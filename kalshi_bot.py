@@ -49,7 +49,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
-    "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. ETH combo features remain independent and project the YES quote trend; when the favorite rounds to at least 90%, that trend cannot relabel the official settlement side. Kraken and combo-only features may inform price targets and quote movement but not the settlement side.",
+    "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement.",
     "combo_quality_gate": "Paused; preserve confidence and settlement data for evaluation without suppressing combo alerts",
     "learning": "Every 3 hours, review combo-only accuracy from official BTC/ETH settlements; after enough examples, fit bounded per-asset weights and keep every accepted version in persistent history",
     "combo_learning_minimums": {"recent_pairs": COMBO_REVIEW_MIN_PAIRS, "training_legs": COMBO_TRAIN_MIN_LEGS, "poor_pair_accuracy": COMBO_POOR_PAIR_ACCURACY},
@@ -2905,7 +2905,7 @@ def combo_leg(db, market, now, asset):
     market_direction = "UP" if mid >= Decimal("0.50") else "DOWN"
     market_probability = mid if market_direction == "UP" else Decimal("1")-mid
     model_direction = "UP" if score > 0 else "DOWN"
-    quote_direction = model_direction
+    quote_direction = "UP" if market_score >= 0 else "DOWN"
     if asset == "BTC":
         # Settlement direction follows Kalshi's favorite; combo features only
         # provide context for price projections.
@@ -2914,9 +2914,9 @@ def combo_leg(db, market, now, asset):
                  "independent combo score=%+.3f",
                  direction, float(market_probability*100), score)
     else:
-        # Keep the ETH-specific model for quote movement, but never confuse a
-        # falling YES quote with an eventual NO settlement when Kalshi shows a
-        # strong UP favorite (or vice versa).
+        # Keep the ETH-specific score as an independent settlement forecast.
+        # A strong Kalshi favorite takes precedence; quote movement is projected
+        # separately from recent YES-price momentum.
         if abs(score) < 0.08 and market_probability < COMBO_MIN_MARKET_PROBABILITY:
             log.info("Combo %s leg held for mixed/flat Kalshi and Kraken evidence: %s score=%+.3f",
                      asset, market["ticker"], score)
@@ -2925,9 +2925,9 @@ def combo_leg(db, market, now, asset):
                      if market_probability >= COMBO_MIN_MARKET_PROBABILITY
                      else model_direction)
         if direction != model_direction:
-            log.info("ETH settlement side follows Kalshi %s %.1f%%; YES quote trend remains %s "
-                     "(score=%+.3f)",
-                     direction, float(market_probability*100), quote_direction, score)
+            log.info("ETH Kalshi favorite %s %.1f%% overrides independent settlement model %s; "
+                     "recent YES quote momentum is %s",
+                     direction, float(market_probability*100), model_direction, quote_direction)
 
     horizon_seconds = min(max(0.0, close_at-now), 300.0)
     if horizon_seconds <= 0:
@@ -2980,7 +2980,7 @@ def combo_leg(db, market, now, asset):
     )
     return {
         "asset": asset, "ticker": market["ticker"], "direction": direction,
-        "quote_direction": quote_direction,
+        "model_direction": model_direction, "quote_direction": quote_direction,
         "start": start, "target": target, "projected": projected,
         "move_amount": move_amount, "eta_seconds": eta_seconds,
         "projection_horizon_seconds": horizon_seconds, "yes_mid": mid,
@@ -3063,6 +3063,10 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         f"Probabilidades Kalshi al momento: UP {eth_up_pct}% · DOWN {100-eth_up_pct}%\n"
     )
     eth_sign = "+" if eth_leg.get("quote_direction", eth_leg["direction"]) == "UP" else "-"
+    eth_model_line = (
+        f"Modelo independiente ETH al cierre: {direction_label(eth_leg['model_direction'])}\n"
+        if eth_leg.get("model_direction") not in (None, eth_leg["direction"]) else ""
+    )
     if btc_leg["start"] is None:
         btc_price = (f"Precio actual Kraken BTC/USD: USD {btc_leg['kraken_price']:,.2f}."
                      if btc_leg.get("kraken_price") is not None
@@ -3100,7 +3104,8 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         "◆ ETH — CONTRATO KALSHI YES\n"
         f"{eth_kraken_line}"
         f"Dirección prevista al cierre: {direction_label(eth_leg['direction'])}\n"
-        f"Tendencia modelada de YES: {direction_label(eth_leg.get('quote_direction', eth_leg['direction']))}\n"
+        f"{eth_model_line}"
+        f"Tendencia reciente de la cotización YES: {direction_label(eth_leg.get('quote_direction', eth_leg['direction']))}\n"
         f"{eth_odds_line}"
         f"Cotización YES actual: USD {eth_leg['start']:.3f} por contrato\n"
         f"Movimiento estimado de YES: {eth_sign}USD {eth_leg['move_amount']:.3f} por contrato\n"
