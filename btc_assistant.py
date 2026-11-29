@@ -24,6 +24,7 @@ OWNER_ID = os.getenv("TELEGRAM_OWNER_ID", "").strip() or CHAT_ID.strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
 SERIES = os.getenv("KALSHI_SERIES", "KXBTC15M")
+ETH_SERIES = os.getenv("KALSHI_ETH_SERIES", "KXETH15M")
 log = logging.getLogger("btc-assistant")
 session = requests.Session()
 session.headers["User-Agent"] = "Rafa-BTC-Market-Assistant/1.0"
@@ -38,6 +39,7 @@ COMMANDS = [
     {"command": "senales", "description": "Ver las últimas señales de Rafa"},
     {"command": "parar", "description": "Dejar de recibir avisos"},
     {"command": "pregunta", "description": "Preguntar a la IA sobre BTC y el mercado"},
+    {"command": "conversar", "description": "Abrir conversación con la IA"},
 ]
 OWNER_COMMANDS = COMMANDS + [
     {"command": "errores", "description": "Ver historial privado de resultados"},
@@ -96,6 +98,11 @@ def get_snapshot():
         response.raise_for_status()
         candles = _series(response.json())
         closes = [float(c[4]) for c in candles if len(c) > 6]
+        snap["btc_candles_1m"] = [
+            {"open": float(c[1]), "high": float(c[2]), "low": float(c[3]),
+             "close": float(c[4]), "volume": float(c[6])}
+            for c in candles[-15:] if len(c) > 6
+        ]
         volumes = [float(c[6]) for c in candles if len(c) > 6]
         highs = [float(c[2]) for c in candles if len(c) > 6]
         lows = [float(c[3]) for c in candles if len(c) > 6]
@@ -151,6 +158,91 @@ def get_snapshot():
             snap["kalshi"] = None
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         snap["kalshi_error"] = str(exc)
+    try:
+        response = session.get(KRAKEN_TICKER, params={"pair": "ETHUSD"}, timeout=10)
+        response.raise_for_status()
+        item = next(iter(response.json().get("result", {}).values()))
+        snap["eth_price"] = float(item["c"][0])
+        snap["eth_high_24h"] = float(item["h"][1])
+        snap["eth_low_24h"] = float(item["l"][1])
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, StopIteration) as exc:
+        snap["eth_kraken_error"] = str(exc)
+
+    try:
+        response = session.get(KRAKEN_OHLC, params={"pair": "ETHUSD", "interval": 1}, timeout=10)
+        response.raise_for_status()
+        candles = _series(response.json())
+        closes = [float(c[4]) for c in candles if len(c) > 6]
+        highs = [float(c[2]) for c in candles if len(c) > 6]
+        lows = [float(c[3]) for c in candles if len(c) > 6]
+        volumes = [float(c[6]) for c in candles if len(c) > 6]
+        snap["eth_candles_1m"] = [
+            {"open": float(c[1]), "high": float(c[2]), "low": float(c[3]),
+             "close": float(c[4]), "volume": float(c[6])}
+            for c in candles[-15:] if len(c) > 6
+        ]
+        if closes:
+            snap["eth_trend_5m_pct"] = ((closes[-1] / closes[-6]) - 1) * 100 if len(closes) >= 6 else None
+            snap["eth_trend_15m_pct"] = ((closes[-1] / closes[-16]) - 1) * 100 if len(closes) >= 16 else None
+            snap["eth_rsi_14_1m"] = _rsi(closes[-100:])
+            snap["eth_ema_9_1m"] = _ema(closes[-100:], 9)
+            snap["eth_ema_21_1m"] = _ema(closes[-100:], 21)
+            snap["eth_high_20m"] = max(highs[-20:])
+            snap["eth_low_20m"] = min(lows[-20:])
+            if len(volumes) >= 21 and sum(volumes[-21:-1]) > 0:
+                snap["eth_volume_last_minute_vs_prior20"] = volumes[-1] / (sum(volumes[-21:-1]) / 20)
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
+        snap["eth_ohlc_error"] = str(exc)
+
+    try:
+        response = session.get(KALSHI_BASE + "/markets",
+                               params={"series_ticker": ETH_SERIES, "status": "open", "limit": 100},
+                               timeout=12)
+        response.raise_for_status()
+        markets = response.json().get("markets", [])
+        now = datetime.now(timezone.utc).timestamp()
+        active = []
+        for market in markets:
+            try:
+                opened = datetime.fromisoformat(market["open_time"].replace("Z", "+00:00")).timestamp()
+                close = datetime.fromisoformat(market["close_time"].replace("Z", "+00:00")).timestamp()
+                if opened <= now < close:
+                    active.append((close, opened, market))
+            except (KeyError, ValueError, TypeError):
+                continue
+        if active:
+            close, opened, market = min(active, key=lambda x: x[0])
+            snap["eth_kalshi"] = {
+                "ticker": market.get("ticker"),
+                "title": market.get("title"),
+                "yes_bid": market.get("yes_bid_dollars"),
+                "yes_ask": market.get("yes_ask_dollars"),
+                "no_bid": market.get("no_bid_dollars"),
+                "no_ask": market.get("no_ask_dollars"),
+                "volume": market.get("volume"),
+                "open_time": market.get("open_time"),
+                "close_time": market.get("close_time"),
+                "elapsed_minutes": max(0, (now-opened)/60),
+                "remaining_minutes": max(0, (close-now)/60),
+                "seconds_remaining": max(0, int(close-now)),
+            }
+        else:
+            snap["eth_kalshi"] = None
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        snap["eth_kalshi_error"] = str(exc)
+    for key in ("kalshi", "eth_kalshi"):
+        market = snap.get(key)
+        if not market:
+            continue
+        try:
+            quotes = [float(value) for value in (market.get("yes_bid"), market.get("yes_ask"))
+                      if value is not None]
+            if quotes:
+                up_mid = sum(quotes)/len(quotes)
+                market["up_probability_pct"] = round(up_mid*100, 1)
+                market["down_probability_pct"] = round((1-up_mid)*100, 1)
+        except (TypeError, ValueError):
+            pass
     return snap
 
 def _fmt(value, digits=2):
@@ -309,6 +401,62 @@ def feedback_report(db):
         lines.append(f"{predicted} → {actual}: {status}; {target}.")
     return "\n".join(lines)
 
+def recent_market_patterns(db):
+    """Summarize sampled paths and official closes for recent BTC and ETH 15-minute markets."""
+    summaries = []
+    now = time.time()
+    sources = [
+        ("BTC", db.execute("""SELECT ticker,direction,close_time FROM kalshi_15m_outcomes
+            WHERE direction IN ('UP','DOWN') AND close_time<=?
+            ORDER BY close_time DESC LIMIT 8""", (now,)).fetchall()),
+        ("ETH", [(ticker, "UP" if str(result).lower() == "yes" else "DOWN", closed)
+                 for ticker, result, closed in db.execute("""SELECT ticker,result,observed_at
+                    FROM kalshi_only_results WHERE ticker LIKE ? AND result IN ('yes','no')
+                    ORDER BY observed_at DESC LIMIT 8""", (ETH_SERIES + "-%",)).fetchall()]),
+    ]
+    for asset, outcomes in sources:
+        if not outcomes:
+            summaries.append(f"{asset}: no hay cierres recientes guardados.")
+            continue
+        up_count = sum(direction == "UP" for _, direction, _ in outcomes)
+        down_count = len(outcomes)-up_count
+        lines = [f"{asset}: últimos {len(outcomes)} cierres oficiales: UP {up_count}, DOWN {down_count}."]
+        for ticker, direction, raw_close in outcomes:
+            close_at = float(raw_close)
+            opened_at = close_at-900
+            rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
+                WHERE ticker=? AND observed_at>=? AND observed_at<=?
+                ORDER BY observed_at""", (ticker, opened_at, close_at)).fetchall()
+            points = []
+            for observed, raw_mid in rows:
+                try:
+                    mid = float(raw_mid)
+                    if math.isfinite(mid) and 0 <= mid <= 1:
+                        points.append((float(observed), mid))
+                except (TypeError, ValueError):
+                    continue
+            if len(points) < 2:
+                lines.append(f"{ticker}: cierre {direction}; recorrido YES sin muestras suficientes.")
+                continue
+            opening = [mid for observed, mid in points if observed <= opened_at+120]
+            crossings = sum((a[1] >= .50) != (b[1] >= .50) for a, b in zip(points, points[1:]))
+            path = (f"YES {min(mid for _, mid in points):.0%}–{max(mid for _, mid in points):.0%}; "
+                    f"{crossings} cruces de 50%")
+            if len(opening) >= 2:
+                path += f"; primeros 2 min {opening[0]:.0%}→{opening[-1]:.0%}"
+            lines.append(f"{ticker}: resultado {direction}; {path}.")
+        summaries.extend(lines)
+    return "\n".join(summaries)
+
+
+def assistant_context(db, is_owner):
+    """Combine public market-path history with private owner-only forecast feedback."""
+    sections = [recent_market_patterns(db)]
+    if is_owner:
+        sections.append(recent_feedback_context(db))
+    return "\n\n".join(section for section in sections if section)
+
+
 def _normalize_private_query(text):
     normalized = unicodedata.normalize("NFKD", (text or "").casefold())
     return "".join(char for char in normalized if not unicodedata.combining(char))
@@ -369,13 +517,20 @@ def _is_owner_private_message(message):
 
 def ai_answer(question, snap, feedback_context="", is_owner=False):
     if not OPENAI_API_KEY:
-        return ("La función de preguntas no está disponible ahora. "
-                "Mientras tanto puedes usar /btc, /ciclo, /mercado y /senales.")
+        log.warning("Conversational AI request skipped: OPENAI_API_KEY is not configured")
+        return ("La IA conversacional no está conectada: falta configurar OPENAI_API_KEY en Render. "
+                "No compartas la clave por Telegram.")
     system = (
-        "Eres Rafa, un asistente de análisis de Bitcoin y del mercado BTC de Kalshi. "
-        "Responde en español sencillo y breve. Usa el bloque JSON de datos actuales para precios, "
-        "indicadores y contrato; no inventes datos ni digas que los tienes si faltan. "
-        "Analiza los ciclos de corto plazo (impulso, retroceso, rango y transición) con tendencia, medias, RSI y niveles cercanos. " "Trata el ciclo como marco de lectura, no como ley: no afirmes que una subida debe caer de inmediato ni que una caída debe rebotar de inmediato; las tendencias pueden continuar y el momento del giro es incierto. " "Limita la lectura al horizonte de los datos disponibles. " "Si preguntan por un minuto específico del contrato, compara ese minuto con elapsed_minutes "
+        "Eres Rafa, un asistente de análisis de BTC y ETH y sus mercados de 15 minutos en Kalshi. "
+        "Responde en español sencillo y breve. Usa los datos actuales de Kraken/Kalshi y el historial de cierres y recorridos recibidos. "
+        "Si la pregunta incluye BTC o Ethereum y un minuto del contrato, analiza ambos porcentajes, el tiempo transcurrido y el restante, "
+        "y contrasta con cierres y recorridos históricos disponibles. Distingue el precio del activo de la probabilidad Kalshi. "
+        "Si los datos que da el usuario difieren de la captura en vivo, señala la diferencia. "
+        "Analiza las últimas 15 velas de un minuto, el volumen, tendencia, medias, RSI, rangos y niveles cercanos cuando estén disponibles. "
+        "Contesta primero con sesgo UP, DOWN o mixto; luego indica los datos que lo respaldan y qué lo invalidaría. "
+        "Distingue la probabilidad actual de Kalshi de tu proyección. Da un objetivo estimado solo si los datos lo permiten; nunca inventes porcentajes. "
+        "No afirmes que una subida debe caer de inmediato ni que una caída debe rebotar; el giro y el cierre son inciertos. "
+        "Limita la lectura al horizonte de los datos disponibles. Si preguntan por un minuto específico del contrato, compara ese minuto con elapsed_minutes "
         "y seconds_remaining y explica el horizonte. Da un sesgo condicionado (alcista, bajista o mixto), "
         "las señales que lo respaldan y qué lo invalidaría. Nunca prometas certeza, ganancias ni 90/99%. "
         "No afirmes que una operación se hizo. Solo calcula escenarios de contratos si el usuario indica "
@@ -506,17 +661,21 @@ def help_text(is_owner=False):
                       "/cancelarinvitaciones — anular enlaces pendientes"])
     lines.extend([
         "/pregunta tu pregunta — consultar la IA con datos actuales",
+        "/conversar — abrir el chat con la IA; luego escribe tu pregunta",
         "También puedes escribir una pregunta normal en el chat.",
         "No se fija una cantidad de contratos: inclúyela solo si quieres calcular un escenario.",
     ])
     return "\n".join(lines)
 
 def register_commands():
+    log.info("Telegram assistant readiness: valid private owner ID=%s; OpenAI API key configured=%s",
+             valid_private_id(OWNER_ID), bool(OPENAI_API_KEY))
     if not TOKEN:
+        log.warning("Telegram assistant is disabled: TELEGRAM_BOT_TOKEN is missing")
         return
     try:
         response = session.post(TELEGRAM_BASE + TOKEN + "/setMyCommands",
-                                json={"commands": [{"command": "start", "description": "Abrir bot privado"}]}, timeout=10)
+                                json={"commands": COMMANDS}, timeout=10)
         response.raise_for_status()
         if OWNER_ID.lstrip("-").isdigit() and int(OWNER_ID) > 0:
             owner_response = session.post(
@@ -531,13 +690,13 @@ def register_commands():
         log.exception("Could not register Telegram command menu")
 
 def process_updates(db):
-    """Receive Telegram text from the configured chat and answer market questions."""
+    """Receive Telegram messages and button callbacks; answer market questions."""
     if not TOKEN or not valid_private_id(OWNER_ID):
         return
     init_access(db)
     row = db.execute("SELECT value FROM telegram_state WHERE key='update_offset'").fetchone()
     offset = int(row[0]) if row else None
-    params = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
+    params = {"timeout": 0, "allowed_updates": json.dumps(["message", "callback_query"])}
     if offset is not None:
         params["offset"] = offset
     try:
@@ -557,18 +716,22 @@ def process_updates(db):
 
     for update in updates:
         update_id = update.get("update_id")
-        message = update.get("message") or {}
+        callback = update.get("callback_query") or {}
+        message = update.get("message") or callback.get("message") or {}
+        sender = callback.get("from") if callback else (message.get("from") or {})
         chat_id = str((message.get("chat") or {}).get("id", ""))
-        text = message.get("text", "")
+        text = callback.get("data", "") if callback else message.get("text", "")
         if update_id is None:
             continue
         try:
-            is_owner = _is_owner_private_message(message)
             is_private_chat = (message.get("chat") or {}).get("type") == "private"
-            sender_id = str((message.get("from") or {}).get("id", ""))
-            if is_private_chat and valid_private_id(chat_id) and sender_id == chat_id and isinstance(text, str) and text.strip():
-                command = text.strip().split(None, 1)[0].split("@", 1)[0].lower()
-                question = text.strip().split(None, 1)[1] if len(text.strip().split(None, 1)) > 1 else ""
+            sender_id = str((sender or {}).get("id", ""))
+            is_owner = bool(OWNER_ID and sender_id == OWNER_ID and is_private_chat)
+            if (is_private_chat and valid_private_id(chat_id) and sender_id == chat_id
+                    and isinstance(text, str) and text.strip()):
+                parts = text.strip().split(None, 1)
+                command = parts[0].split("@", 1)[0].lower()
+                question = parts[1] if len(parts) > 1 else ""
                 sensitive_request = (
                     _asks_for_credentials(text)
                     or _asks_about_bot_internals(text)
@@ -597,6 +760,14 @@ def process_updates(db):
                 elif command in ("/parar", "/stop"):
                     db.execute("DELETE FROM telegram_subscribers WHERE chat_id=?", (chat_id,))
                     reply = "Listo. Este chat ya no recibirá avisos. Puedes volver con /play."
+                elif command in ("/conversar", "conversar", "/chat", "chat"):
+                    if question:
+                        snap = get_snapshot()
+                        reply = ai_answer(question, snap, assistant_context(db, is_owner),
+                                          is_owner=is_owner)
+                    else:
+                        reply = ("🧠 Conversación lista. Escríbeme tu pregunta sobre BTC o ETH "
+                                 "y revisaré los datos actuales de Kraken, Kalshi y los cierres guardados.")
                 elif command == "/btc":
                     reply = btc_report(get_snapshot())
                 elif command == "/ciclo":
@@ -612,23 +783,47 @@ def process_updates(db):
                         reply = "Escribe: /pregunta ¿Bitcoin seguirá subiendo en el minuto 8?"
                     else:
                         snap = get_snapshot()
-                        context = recent_feedback_context(db) if is_owner else ""
-                        reply = ai_answer(question, snap, context, is_owner=is_owner)
+                        reply = ai_answer(question, snap, assistant_context(db, is_owner),
+                                          is_owner=is_owner)
                 elif not text.strip().startswith("/"):
-                    snap = get_snapshot()
-                    context = recent_feedback_context(db) if is_owner else ""
-                    reply = ai_answer(text.strip(), snap, context, is_owner=is_owner)
+                    if _normalize_private_query(text) in ("conversar", "iniciar conversacion", "hablar con rafa"):
+                        reply = ("🧠 Conversación lista. Escríbeme tu pregunta sobre BTC o ETH "
+                                 "y revisaré los datos actuales de Kraken, Kalshi y los cierres guardados.")
+                    else:
+                        snap = get_snapshot()
+                        reply = ai_answer(text.strip(), snap, assistant_context(db, is_owner),
+                                          is_owner=is_owner)
                 else:
                     reply = "No reconozco ese comando. Usa /ayuda."
                 send_message(chat_id, reply)
+            if callback.get("id"):
+                answer_callback_query(callback["id"])
         except Exception:
             log.exception("Could not answer Telegram update %s", update_id)
             if (message.get("chat") or {}).get("type") == "private" and valid_private_id(chat_id):
                 send_message(chat_id, "No pude procesar la solicitud. Intenta de nuevo.")
+            if callback.get("id"):
+                answer_callback_query(callback["id"])
         db.execute("""INSERT INTO telegram_state(key,value) VALUES ('update_offset',?)
                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
                    (str(int(update_id) + 1),))
         db.commit()
+
+
+def answer_callback_query(callback_id):
+    if not TOKEN:
+        return False
+    try:
+        response = session.post(
+            TELEGRAM_BASE + TOKEN + "/answerCallbackQuery",
+            json={"callback_query_id": callback_id},
+            timeout=10)
+        response.raise_for_status()
+        return bool(response.json().get("ok"))
+    except (requests.RequestException, ValueError):
+        log.exception("Telegram callback acknowledgement failed")
+        return False
+
 
 def send_message(chat_id, message):
     if not TOKEN:
