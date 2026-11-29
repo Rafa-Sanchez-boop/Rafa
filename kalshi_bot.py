@@ -55,7 +55,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
-    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Possible reversal alerts use two consecutive opposing quote moves; confirmation requires three quotes at 70%, with a fallback confirmation if a fast jump crosses before the early alert. No 80% model-confidence gate; combo rules are separate.",
+    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Possible reversal alerts watch either side gaining at least 5 probability points across two consecutive rising quotes, without requiring the previous favorite to reach 70%; confirmation requires three quotes at 70%. No 80% model-confidence gate; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
@@ -1594,7 +1594,7 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
 
 
 def kalshi_probability_reversal(db, ticker, opened_at, now):
-    """Predict a 70% opposite-side move up to 30 seconds before it may happen."""
+    """Warn when either side starts gaining probability, before 70% confirmation."""
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
         ORDER BY observed_at""",
@@ -1605,57 +1605,43 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
         return None
     current_time, current_mid = points[-1]
     prior_candidates = [(t, mid) for t, mid in points
-                        if 20 <= now-t <= 40]
+                        if 5 <= now-t <= 40]
     if not prior_candidates:
         return None
-    prior_time, prior_mid = min(prior_candidates, key=lambda p: abs((now-p[0])-30))
-    prior_direction = "UP" if prior_mid >= Decimal("0.50") else "DOWN"
-    prior_probability = (prior_mid if prior_direction == "UP"
-                         else Decimal("1")-prior_mid)
-    if prior_probability < Decimal("0.70"):
-        return None
-    reversal = "DOWN" if prior_direction == "UP" else "UP"
-    target_mid = Decimal("0.30") if reversal == "DOWN" else Decimal("0.70")
-    if (reversal == "UP" and current_mid >= Decimal("0.70")) or (
-            reversal == "DOWN" and current_mid <= Decimal("0.30")):
-        return None  # The threshold was already reached; this is no longer an early prediction.
+    prior_time, prior_mid = min(prior_candidates, key=lambda p: abs((now-p[0])-20))
     recent = [(t, mid) for t, mid in points if t >= now-30]
-    if len(recent) < 3 or recent[-1][0]-recent[0][0] < 10:
+    if len(recent) < 3 or recent[-1][0]-recent[0][0] < 5:
         return None
-    # Two consecutive opposing quote moves can trigger the early warning;
-    # waiting for three moves let fast reversals pass between scan cycles.
-    changes = [b[1]-a[1] for a, b in zip(recent[-3:], recent[-2:])]
-    rising = reversal == "UP"
-    if not all(change > 0 if rising else change < 0 for change in changes):
-        return None
-    rate_per_second = (current_mid-prior_mid)/Decimal(str(current_time-prior_time))
-    if (rising and rate_per_second <= 0) or (not rising and rate_per_second >= 0):
-        return None
-    seconds_to_threshold = (target_mid-current_mid)/rate_per_second
-    if seconds_to_threshold <= 0 or seconds_to_threshold > 30:
-        return None
-    projected_mid = current_mid + rate_per_second*Decimal("30")
-    projected_probability = (projected_mid if reversal == "UP"
-                             else Decimal("1")-projected_mid)
-    if projected_probability < Decimal("0.70"):
-        return None
-    elapsed = max(0, int(current_time-opened_at))
-    moment = f"{elapsed//60:02d}:{elapsed%60:02d}"
-    eta = max(1, int(seconds_to_threshold))
-    label = direction_label(reversal)
-    return {
-        "base": prior_direction, "direction": reversal,
-        "evidence": (
-            f"Predicción anticipada: Kalshi estaba {prior_direction} "
-            f"{prior_probability:.0%} hace {now-prior_time:.0f}s; la tendencia YES "
-            f"proyecta {label} ≥70% en unos {eta}s "
-            f"(proyección lineal a 30s: {projected_probability:.0%}; "
-            f"ahora {reversal} "
-            f"{(current_mid if rising else Decimal('1')-current_mid):.0%}; "
-            f"minuto del contrato {moment})."
-        ),
-    }
 
+    for direction in ("UP", "DOWN"):
+        probability = lambda mid: mid if direction == "UP" else Decimal("1")-mid
+        prior_probability = probability(prior_mid)
+        current_probability = probability(current_mid)
+        changes = [probability(b[1])-probability(a[1])
+                   for a, b in zip(recent[-3:], recent[-2:])]
+        if not all(change > 0 for change in changes):
+            continue
+        if current_probability-prior_probability < Decimal("0.05"):
+            continue
+        # The predictive notice is for the move toward 50–70%; sustained 70%
+        # is handled separately as a confirmation.
+        if current_probability >= Decimal("0.70"):
+            continue
+        elapsed = max(0, int(current_time-opened_at))
+        moment = f"{elapsed//60:02d}:{elapsed%60:02d}"
+        base = "DOWN" if direction == "UP" else "UP"
+        change_pp = (current_probability-prior_probability)*100
+        return {
+            "base": base, "direction": direction,
+            "evidence": (
+                f"Posible giro {direction}: la probabilidad de {direction} "
+                f"subió de {prior_probability:.0%} a {current_probability:.0%} "
+                f"(+{change_pp:.0f} puntos en {current_time-prior_time:.0f}s), "
+                f"con dos cotizaciones consecutivas al alza; "
+                f"minuto del contrato {moment}."
+            ),
+        }
+    return None
 
 def reversal_threshold_confirmed(db, ticker, direction, now):
     """Confirm a predicted reversal after three recent quotes sustain 70% odds."""
@@ -1729,7 +1715,7 @@ def monitor_kalshi_reversal(db, market, now, opened_at):
             if prior_mid is not None:
                 prior_probabilities.append(
                     prior_mid if base == "UP" else Decimal("1")-prior_mid)
-        if not prior_probabilities or max(prior_probabilities) < Decimal("0.70"):
+        if not prior_probabilities or max(prior_probabilities) >= Decimal("0.70"):
             continue
         send_reversal_event(
             db, ticker, "LIVE_15M", base, direction, "confirmed",
