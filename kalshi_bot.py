@@ -24,6 +24,9 @@ OPENING_REVIEW_SECONDS = 20
 OPENING_IMPULSE_ENABLED = False  # Legacy opening signal remains paused.
 EARLY_ENTRY_MIN_MOVE = Decimal("0.015")
 EARLY_ENTRY_MIN_RECENT_MOVE = Decimal("0.004")
+EARLY_ENTRY_MAX_SIDE_PROBABILITY = Decimal("0.65")
+EARLY_ENTRY_MIN_SPOT_30S = Decimal("0.00025")
+EARLY_ENTRY_MIN_SPOT_15S = Decimal("0.00012")
 FALSE_IMPULSE_MIN_MOVE = Decimal("0.025")
 FALSE_IMPULSE_MIN_RETRACE = Decimal("0.010")
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
@@ -51,7 +54,7 @@ RULES_SNAPSHOT = json.dumps({
     "scan_seconds": SCAN_SECONDS, "opening_prediction_delay_seconds": OPENING_REVIEW_SECONDS,
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
     "signal_rule": "Disable the separate LAST_5M entry alert. Send standalone BTC early-entry and false-impulse alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
-    "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
+    "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
     "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. False-impulse alerts require a quote impulse followed by a sustained retracement. No 80% model-confidence gate; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
@@ -1892,50 +1895,92 @@ def independent_btc_alerts(db, market, now):
 
     base = next(((t, value) for t, value in reversed(path) if t <= now-30), None)
     recent = [(t, value) for t, value in path if t >= now-15]
+    quote_direction = None
+    change = recent_change = Decimal("0")
+    trend_confirmed = False
     if base and 20 <= now-base[0] <= 40 and len(recent) >= 3:
         change = current_mid-base[1]
         recent_change = current_mid-recent[0][1]
-        direction = "UP" if change > 0 else "DOWN" if change < 0 else None
-        if direction:
+        quote_direction = "UP" if change > 0 else "DOWN" if change < 0 else None
+        if quote_direction:
             last_points = path[-5:]
             steps = [b[1]-a[1] for a, b in zip(last_points, last_points[1:])]
-            aligned_steps = sum(step > Decimal("0.0005") if direction == "UP"
+            aligned_steps = sum(step > Decimal("0.0005") if quote_direction == "UP"
                                 else step < Decimal("-0.0005") for step in steps)
             trend_confirmed = (len(steps) >= 2
                                and aligned_steps >= max(2, len(steps)-1))
-            spot_confirmed = False
-            if kraken_last_quote and now-kraken_last_quote[0] <= 15:
-                spot_base = next(((t, price) for t, price in reversed(kraken_samples)
-                                  if t <= now-30), None)
-                if spot_base and 20 <= now-spot_base[0] <= 40:
-                    spot_change = (kraken_last_quote[1]-spot_base[1])/spot_base[1]
-                    spot_confirmed = (
-                        spot_change >= Decimal("0.00008") if direction == "UP"
-                        else spot_change <= Decimal("-0.00008"))
-            if (abs(change) >= EARLY_ENTRY_MIN_MOVE
-                    and abs(recent_change) >= EARLY_ENTRY_MIN_RECENT_MOVE
-                    and ((direction == "UP" and recent_change > 0)
-                         or (direction == "DOWN" and recent_change < 0))
-                    and (trend_confirmed or spot_confirmed)):
-                odds = f"UP {current_mid:.0%} · DOWN {1-current_mid:.0%}"
-                entry_price = (kraken_last_quote[1] if kraken_last_quote
-                               and now-kraken_last_quote[0] <= 15 else None)
-                price_line = (f"₿ BTC/USD Kraken: USD {entry_price:,.2f}\n"
-                              if entry_price is not None else "")
-                message = (
-                    "🚨 BTC 15M · ENTRADA ANTICIPADA\n"
-                    f"🧾 Contrato: {ticker}\n"
-                    f"🧭 Posible movimiento inicial: {direction_label(direction)}\n"
-                    f"📊 Kalshi ahora: {odds}\n"
-                    f"📈 Cambio YES en 30 s: {change:+.1%}; últimos 15 s: {recent_change:+.1%}\n"
-                    f"{price_line}"
-                    "Señal temprana por aceleración del movimiento; puede fallar o revertirse."
-                )
-                record_alert("EARLY_ENTRY", direction, "Entrada anticipada", message, {
-                    "yes_change_30s": str(change), "yes_change_15s": str(recent_change),
-                    "trend_confirmed": trend_confirmed, "spot_confirmed": spot_confirmed,
-                    "yes_mid": str(current_mid),
-                })
+
+    spot_direction = None
+    spot_change_30s = spot_change_15s = Decimal("0")
+    spot_pre_move = False
+    if kraken_last_quote and now-kraken_last_quote[0] <= 15:
+        spot_base_30 = next(((t, price) for t, price in reversed(kraken_samples)
+                             if t <= now-30), None)
+        spot_base_15 = next(((t, price) for t, price in reversed(kraken_samples)
+                             if t <= now-15), None)
+        if (spot_base_30 and 20 <= now-spot_base_30[0] <= 40
+                and spot_base_15 and 5 <= now-spot_base_15[0] <= 25):
+            spot_change_30s = (kraken_last_quote[1]-spot_base_30[1])/spot_base_30[1]
+            spot_change_15s = (kraken_last_quote[1]-spot_base_15[1])/spot_base_15[1]
+            if (spot_change_30s > 0 and spot_change_15s > 0):
+                spot_direction = "UP"
+                spot_pre_move = (spot_change_30s >= EARLY_ENTRY_MIN_SPOT_30S
+                                 and spot_change_15s >= EARLY_ENTRY_MIN_SPOT_15S)
+            elif spot_change_30s < 0 and spot_change_15s < 0:
+                spot_direction = "DOWN"
+                spot_pre_move = (spot_change_30s <= -EARLY_ENTRY_MIN_SPOT_30S
+                                 and spot_change_15s <= -EARLY_ENTRY_MIN_SPOT_15S)
+
+    candidates = []
+    if quote_direction and trend_confirmed:
+        side_probability = (current_mid if quote_direction == "UP"
+                            else Decimal("1")-current_mid)
+        if (abs(change) >= EARLY_ENTRY_MIN_MOVE
+                and abs(recent_change) >= EARLY_ENTRY_MIN_RECENT_MOVE
+                and ((quote_direction == "UP" and recent_change > 0)
+                     or (quote_direction == "DOWN" and recent_change < 0))
+                and side_probability <= EARLY_ENTRY_MAX_SIDE_PROBABILITY):
+            candidates.append((quote_direction, side_probability, "Kalshi"))
+
+    if spot_direction and spot_pre_move:
+        side_probability = (current_mid if spot_direction == "UP"
+                            else Decimal("1")-current_mid)
+        quote_not_strongly_opposed = (
+            recent_change >= Decimal("-0.005") if spot_direction == "UP"
+            else recent_change <= Decimal("0.005"))
+        if (Decimal("0.35") <= side_probability <= EARLY_ENTRY_MAX_SIDE_PROBABILITY
+                and quote_not_strongly_opposed):
+            candidates.append((spot_direction, side_probability, "Kraken"))
+
+    if candidates:
+        direction, side_probability, trigger_source = candidates[-1]
+        odds = f"UP {current_mid:.0%} · DOWN {1-current_mid:.0%}"
+        entry_price = (kraken_last_quote[1] if kraken_last_quote
+                       and now-kraken_last_quote[0] <= 15 else None)
+        price_line = (f"₿ BTC/USD Kraken: USD {entry_price:,.2f}\n"
+                      if entry_price is not None else "")
+        source_line = (
+            f"📡 Disparador temprano: {trigger_source}; "
+            f"Kraken 30 s {spot_change_30s:+.2%} · 15 s {spot_change_15s:+.2%}\n"
+            if trigger_source == "Kraken" else
+            f"📈 Cambio YES: 30 s {change:+.1%} · 15 s {recent_change:+.1%}\n"
+        )
+        message = (
+            "🚨 BTC 15M · POSIBLE ENTRADA ANTES DEL IMPULSO\n"
+            f"🧾 Contrato: {ticker}\n"
+            f"🧭 Posible dirección temprana: {direction_label(direction)}\n"
+            f"📊 Kalshi ahora: {odds} (la probabilidad del lado señalado aún es {side_probability:.0%})\n"
+            f"{source_line}"
+            f"{price_line}"
+            "Aviso anticipado basado en aceleración observable; puede fallar o revertirse."
+        )
+        record_alert("EARLY_ENTRY", direction, "Entrada anticipada", message, {
+            "trigger_source": trigger_source, "yes_change_30s": str(change),
+            "yes_change_15s": str(recent_change),
+            "spot_change_30s": str(spot_change_30s),
+            "spot_change_15s": str(spot_change_15s),
+            "yes_mid": str(current_mid),
+        })
 
     # A false impulse requires a meaningful move followed by a sustained retracement.
     impulse_points = path[:-1]
