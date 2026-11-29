@@ -21,7 +21,7 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
 OPENING_REVIEW_SECONDS = 20
-COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
+COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-conflict-aware-v7"
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
 COMBO_REVIEW_MIN_PAIRS = 8
 COMBO_POOR_PAIR_ACCURACY = 0.60
@@ -3229,7 +3229,8 @@ def combo_leg(db, market, now, asset):
     )
     return {
         "asset": asset, "ticker": market["ticker"], "direction": direction,
-        "model_direction": model_direction, "quote_direction": quote_direction,
+        "model_direction": model_direction, "market_direction": market_direction,
+        "quote_direction": quote_direction,
         "start": start, "target": target, "projected": projected,
         "move_amount": move_amount, "eta_seconds": eta_seconds,
         "projection_horizon_seconds": horizon_seconds, "yes_mid": mid,
@@ -3266,18 +3267,32 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     combo_key = str(btc_ticker) + "|" + str(eth_ticker)
     existing = db.execute("""SELECT btc_direction,eth_direction,alert_sent
         FROM kalshi_combo_forecasts WHERE combo_key=?""", (combo_key,)).fetchone()
-    if existing:
-        if existing[2]:
-            track_combo_reversals(db, combo_key, btc_market, eth_market, now)
+    shadow_existing = bool(existing and not existing[2])
+    if existing and existing[2]:
+        track_combo_reversals(db, combo_key, btc_market, eth_market, now)
         return
     btc_leg = combo_leg(db, btc_market, now, "BTC")
     eth_leg = combo_leg(db, eth_market, now, "ETH")
     if btc_leg is None or eth_leg is None:
         return
-    btc_market_probability = (btc_leg["yes_mid"] if btc_leg["direction"] == "UP"
-                              else Decimal("1")-btc_leg["yes_mid"])
-    eth_market_probability = (eth_leg["yes_mid"] if eth_leg["direction"] == "UP"
-                              else Decimal("1")-eth_leg["yes_mid"])
+    btc_market_probability = btc_leg["market_probability"]
+    eth_market_probability = eth_leg["market_probability"]
+    conflicted_legs = [
+        leg for leg in (btc_leg, eth_leg)
+        if (leg["market_probability"] < COMBO_MIN_MARKET_PROBABILITY
+            and leg["model_direction"] != leg["market_direction"])
+    ]
+    if conflicted_legs:
+        conflict_summary = "; ".join(
+            f"{leg['asset']} Kalshi {leg['market_direction']} "
+            f"{leg['market_probability']:.1%} vs modelo {leg['model_direction']}"
+            for leg in conflicted_legs
+        )
+        log.info(
+            "Combo held for fresh evidence: favorite below %.1f%% conflicts with model; "
+            "will reevaluate on next scan: %s",
+            float(COMBO_MIN_MARKET_PROBABILITY*100), conflict_summary)
+        return
     if (COMBO_QUALITY_FILTERS_ENABLED and
             (btc_market_probability < COMBO_MIN_MARKET_PROBABILITY
              or eth_market_probability < COMBO_MIN_MARKET_PROBABILITY)):
@@ -3370,7 +3385,15 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     )
     if not notify(message, db=db, broadcast=True):
         return
-    record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
+    if shadow_existing:
+        db.execute("""UPDATE kalshi_combo_forecasts
+            SET issued_at=?,close_at=?,btc_direction=?,eth_direction=?,
+                alert_sent=1,combo_version=?
+            WHERE combo_key=? AND alert_sent=0""",
+            (now, btc_close, btc_leg["direction"], eth_leg["direction"],
+             COMBO_RULE_VERSION, combo_key))
+    else:
+        record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
     ensure_combo_reversal_shadow_table(db)
     for asset, leg in (("BTC", btc_leg), ("ETH", eth_leg)):
         db.execute("""INSERT OR IGNORE INTO kalshi_combo_reversal_shadow
