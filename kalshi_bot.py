@@ -21,7 +21,7 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
 OPENING_REVIEW_SECONDS = 20
-COMBO_RULE_VERSION = "combo-btc-inverted-direction-test-v1"
+COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
 COMBO_BTC_DIRECTION_TRIAL_ENABLED = False
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
 COMBO_REVIEW_MIN_PAIRS = 8
@@ -48,7 +48,7 @@ RULES_SNAPSHOT = json.dumps({
     "signal_rule": "At BTC 15-minute opening, wait for the first BTC/USD impulse and use the immediately previous completed Kalshi YES path to estimate the opposite pullback; send a separate forecast 250 seconds before close",
     "opening_prediction_rule": "Wait at least 20 seconds after open for a BTC/USD move of at least 0.01%, then forecast the opposite pullback using the previous complete contract path",
     "combo_rule_version": COMBO_RULE_VERSION,
-    "combo_btc_direction_trial": "test version: invert only BTC combo direction versus Kalshi YES favorite; ETH remains unchanged; score each BTC leg against official settlement.",
+    "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
     "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement.",
@@ -2609,9 +2609,6 @@ def evaluate_combo_reviews(db, now):
             f"🧾 ETH {eth_ticker}: pronóstico {direction_label(eth_pred)} · oficial {eth_result.upper()} {'✅' if eth_ok else '❌'}",
             f"🏁 Combo: {'✅ ACERTÓ LAS DOS PATAS' if combo_ok else '❌ NO ACERTÓ EL COMBO'}",
         ]
-        trial_summary = combo_btc_direction_trial_summary(db)
-        if trial_summary:
-            message_lines.append(trial_summary)
         message_lines.append(
             f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} ({accuracy:.0%} de combos completos)."
         )
@@ -3025,14 +3022,12 @@ def combo_leg(db, market, now, asset):
     model_direction = "UP" if score > 0 else "DOWN"
     quote_direction = "UP" if market_score >= 0 else "DOWN"
     if asset == "BTC":
-        # Trial only: invert the corrected YES-to-direction mapping for BTC combo legs.
-        # Production remains on main with the normal Kalshi favorite mapping.
-        direction = "DOWN" if market_direction == "UP" else "UP"
-        market_probability = mid if direction == "UP" else Decimal("1")-mid
-        log.info("BTC combo direction inversion test: YES=%.1f%%; trial=%s at %.1f%%; "
-                 "standard=%s; independent combo score=%+.3f",
-                 float(mid*100), direction, float(market_probability*100),
-                 market_direction, score)
+        # Settlement direction follows Kalshi's favorite; combo features only
+        # provide context for price projections.
+        direction = market_direction
+        log.info("BTC combo settlement direction follows Kalshi: %s %.1f%%; "
+                 "independent combo score=%+.3f",
+                 direction, float(market_probability*100), score)
     else:
         # Keep the ETH-specific score as an independent settlement forecast.
         # A strong Kalshi favorite takes precedence; quote movement is projected
@@ -3225,7 +3220,7 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         btc_block = (
             "₿ BTC — KALSHI + CONFIRMACIÓN KRAKEN\n"
             f"Dirección prevista: {direction_label(btc_leg['direction'])}\n"
-            f"Probabilidad de la dirección de prueba Kalshi: {btc_leg['market_probability']:.0%}\n"
+            f"Probabilidad mayor Kalshi: {btc_leg['market_probability']:.0%}\n"
             f"{btc_odds_line}"
             f"{btc_price} Proyección: reuniendo trayectoria.\n\n"
         )
@@ -3249,7 +3244,7 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         if eth_leg.get("kraken_price") is not None else ""
     )
     message = (
-        "🧪 PRUEBA · DIRECCIÓN BTC INVERTIDA\n🧩 COMBO BTC + ETH · ÚLTIMOS 3 MIN\n"
+        "🧩 COMBO BTC + ETH · ÚLTIMOS 3 MIN\n"
         f"⏳ Horizonte común de proyección: {projection_horizon_label}\n\n"
         f"{btc_block}"
         "◆ ETH — CONTRATO KALSHI YES\n"
