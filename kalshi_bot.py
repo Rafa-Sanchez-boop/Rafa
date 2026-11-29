@@ -1694,15 +1694,23 @@ def kalshi_large_entry_signal(db, ticker, opened_at, now):
         elapsed_in_contract = max(0, int(current_time-opened_at))
         moment = f"{elapsed_in_contract//60:02d}:{elapsed_in_contract%60:02d}"
         base = "DOWN" if direction == "UP" else "UP"
+        projected_up = projected if direction == "UP" else Decimal("1")-projected
+        projected_down = Decimal("1")-projected_up
         return {
             "base": base,
             "direction": direction,
             "evidence": (
-                f"Kalshi {direction}: {prior_probability:.0%}→{current_probability:.0%} "
-                f"en {elapsed:.0f}s; proyección a 30s: {projected:.0%} "
-                f"(cambio grande estimado de {projected_swing:.0%}). "
-                f"Patrones parecidos: {historical['hits']}/{historical['total']} "
-                f"cierres a favor ({historical_rate:.0%}); minuto {moment}."
+                f"Probabilidades Kalshi ahora: UP {current_mid:.0%} · "
+                f"DOWN {Decimal('1')-current_mid:.0%}. "
+                f"Estimación a 30s: UP {projected_up:.0%} · "
+                f"DOWN {projected_down:.0%}. "
+                f"Recorrido estimado: UP {current_mid:.0%}→{projected_up:.0%} · "
+                f"DOWN {Decimal('1')-current_mid:.0%}→{projected_down:.0%}. "
+                f"Impulso observado en {elapsed:.0f}s; cambio estimado "
+                f"{projected_swing:.0%}. "
+                f"Patrones parecidos cerraron a favor en "
+                f"{historical['hits']}/{historical['total']} casos "
+                f"({historical_rate:.0%}); minuto {moment}."
             ),
         }
     return None
