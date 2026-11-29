@@ -21,6 +21,12 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
 OPENING_REVIEW_SECONDS = 20
+OPENING_IMPULSE_ENABLED = False  # Paused, retained for history; new signals use separate trial phases.
+OPENING_TRIAL_MIN_CONFIDENCE = 0.80
+OPENING_TRIAL_MIN_MODEL_SAMPLES = 100
+OPENING_TRIAL_MIN_VALIDATION_SAMPLES = 20
+OPENING_TRIAL_MIN_BALANCED_ACCURACY = 0.62
+OPENING_TRIAL_LOW_SIDE_PROBABILITY = Decimal("0.35")
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
 COMBO_BTC_DIRECTION_TRIAL_ENABLED = False
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
@@ -37,7 +43,7 @@ COMBO_MIN_SETTLED = 30
 COMBO_MIN_JOINT_ACCURACY = 0.90
 COMBO_MIN_MARKET_PROBABILITY = Decimal("0.895")  # Displayed as 90% in whole-percent combo alerts
 MIN_VOLUME = Decimal("0")
-BOT_VERSION = os.getenv("BOT_VERSION", "rafa-first-impulse-open-250s-combo-v1")
+BOT_VERSION = os.getenv("BOT_VERSION", "rafa-opening-swing-false-impulse-trial-v1")
 PANEL_URL = os.getenv("RAFA_PANEL_URL", "").rstrip("/")
 PANEL_SECRET = os.getenv("RAFA_PANEL_SECRET", "")
 PANEL_SITES_AUTH = os.getenv("RAFA_PANEL_SITES_AUTH", "")
@@ -45,8 +51,9 @@ RULES_SNAPSHOT = json.dumps({
     "series": SERIES, "eth_series": ETH_SERIES,
     "scan_seconds": SCAN_SECONDS, "opening_prediction_delay_seconds": OPENING_REVIEW_SECONDS,
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
-    "signal_rule": "At BTC 15-minute opening, wait for the first BTC/USD impulse and use the immediately previous completed Kalshi YES path to estimate the opposite pullback; send a separate forecast 250 seconds before close",
-    "opening_prediction_rule": "Wait at least 20 seconds after open for a BTC/USD move of at least 0.01%, then forecast the opposite pullback using the previous complete contract path",
+    "signal_rule": "Pause the former opening pullback alert without deleting it. Trial two independent opening forecasts: early low-probability-side swing and possible false impulse against a validated adaptive model; track each phase separately.",
+    "opening_trial": {"min_model_confidence": OPENING_TRIAL_MIN_CONFIDENCE, "min_model_samples": OPENING_TRIAL_MIN_MODEL_SAMPLES, "min_validation_samples": OPENING_TRIAL_MIN_VALIDATION_SAMPLES, "min_balanced_accuracy": OPENING_TRIAL_MIN_BALANCED_ACCURACY, "low_side_probability_max": str(OPENING_TRIAL_LOW_SIDE_PROBABILITY), "phases": ["OPEN_SWING_TRIAL", "OPEN_FALSE_IMPULSE_TRIAL"]},
+    "opening_prediction_rule": "Only send separately tracked experimental swing or false-impulse alerts when the adaptive model has sufficient samples and validation; show current Kalshi odds separately from model confidence.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
@@ -1844,7 +1851,172 @@ def learned_signal(db, market, now):
              ticker, direction, basis)
 
 
+def opening_experimental_signals(db, market, now):
+    """Send two independently tracked, early opening forecasts from a validated BTC model."""
+    ticker = market.get("ticker", "")
+    if not ticker or not ticker.startswith(SERIES + "-"):
+        return
+    opened_at = ts(market.get("open_time"))
+    close_at = ts(market.get("close_time"))
+    if opened_at is None or close_at is None or not (opened_at <= now < close_at):
+        return
+    elapsed = now-opened_at
+    if not (OPENING_REVIEW_SECONDS <= elapsed <= 300):
+        return
+    if kraken_last_quote is None or now-kraken_last_quote[0] > 15:
+        return
+
+    # Both trial types use the same out-of-sample model basis, but are emitted
+    # and evaluated under different phases so their results never get mixed.
+    learned = learned_direction(db, market, "BTC", now, "EARLY_5M")
+    if learned is None:
+        return
+    _, features, _, _, _ = learned
+    model = adaptive_model_prediction(db, features, now)
+    if model is None:
+        return
+    model_direction, probability_up, model_samples, validation_accuracy = model
+    model_confidence = max(probability_up, 1.0-probability_up)
+    model_row = db.execute(
+        "SELECT model_json FROM adaptive_models WHERE name='btc_direction'").fetchone()
+    if not model_row:
+        return
+    try:
+        validation_samples = int(json.loads(model_row[0]).get("validation_samples", 0))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return
+    if (model_confidence < OPENING_TRIAL_MIN_CONFIDENCE
+            or model_samples < OPENING_TRIAL_MIN_MODEL_SAMPLES
+            or validation_samples < OPENING_TRIAL_MIN_VALIDATION_SAMPLES
+            or validation_accuracy < OPENING_TRIAL_MIN_BALANCED_ACCURACY):
+        return
+
+    q = quote(market)
+    if q is None:
+        return
+    current_mid = q[2]
+    current_price = kraken_last_quote[1]
+    opening = db.execute("""SELECT kraken_usd,yes_mid,observed_at
+        FROM kalshi_opening_journal WHERE ticker=? ORDER BY observed_at LIMIT 1""",
+        (ticker,)).fetchone()
+    if opening and opening[0]:
+        open_price = dec(opening[0])
+        open_mid = dec(opening[1])
+    else:
+        opening_samples = [(t, price) for t, price in kraken_samples
+                           if opened_at <= t <= now]
+        if not opening_samples:
+            return
+        open_price = opening_samples[0][1]
+        first_quote = db.execute("""SELECT yes_mid FROM kalshi_only_samples
+            WHERE ticker=? AND observed_at>=? ORDER BY observed_at LIMIT 1""",
+            (ticker, opened_at)).fetchone()
+        open_mid = dec(first_quote[0]) if first_quote else None
+    if open_price is None or open_price <= 0 or open_mid is None:
+        return
+
+    btc_change = current_price-open_price
+    quote_change = current_mid-open_mid
+    if (abs(btc_change) < open_price*Decimal("0.0001")
+            or abs(quote_change) < Decimal("0.005")):
+        return
+    observed_direction = "UP" if btc_change > 0 else "DOWN"
+    quote_direction = "UP" if quote_change > 0 else "DOWN"
+    if observed_direction != quote_direction:
+        return
+
+    target_side_probability = (current_mid if model_direction == "UP"
+                               else Decimal("1")-current_mid)
+    confidence_text = f"{model_confidence:.0%}"
+    validation_text = f"{validation_accuracy:.0%}"
+    actual_odds_text = f"UP {current_mid:.0%} · DOWN {1-current_mid:.0%}"
+    minute_text = f"{int(elapsed)//60:02d}:{int(elapsed)%60:02d}"
+    shared_footer = (
+        f"📊 Validación histórica del modelo: {validation_text} "
+        f"(n={model_samples}; validación n={validation_samples}).\n"
+        f"⏳ Minuto del contrato: {minute_text}\n"
+        "Proyección experimental; la confianza del modelo no es la cotización actual de Kalshi."
+    )
+
+    # Signal 1: the model favors a side that Kalshi still prices as unlikely,
+    # while the live BTC/YES move has begun in that same direction.
+    if (observed_direction == model_direction
+            and target_side_probability <= OPENING_TRIAL_LOW_SIDE_PROBABILITY):
+        phase = "OPEN_SWING_TRIAL"
+        if not db.execute(
+                "SELECT 1 FROM kalshi_only_alerts WHERE ticker=? AND phase=?",
+                (ticker, phase)).fetchone():
+            side = direction_label(model_direction)
+            message = (
+                "🧪 GIRO FUERTE ANTICIPADO · PRUEBA\n"
+                f"🧾 Contrato: {ticker}\n"
+                f"📊 Probabilidades Kalshi actuales: {actual_odds_text}\n"
+                f"🧭 Modelo: posible movimiento fuerte hacia {side} "
+                f"(confianza experimental {confidence_text})\n"
+                f"📍 Posible entrada anticipada cerca de USD {current_price:,.2f}\n"
+                f"El lado proyectado sigue por debajo de 35% en Kalshi "
+                f"({target_side_probability:.0%}); el movimiento podría no sostenerse.\n"
+                f"{shared_footer}"
+            )
+            if notify(message, db=db, broadcast=True):
+                db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
+                    (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
+                    VALUES (?,?,?,?,?,?)""",
+                    (ticker, phase, now, model_direction, BOT_VERSION, RULES_SNAPSHOT))
+                db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
+                    (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
+                     status,source,bot_version,rules_snapshot,model_features)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (f"kalshi-cycle:{ticker}:{phase}", ticker, phase,
+                     model_direction, now, close_at, str(current_price), "pending",
+                     "bot_forecast", BOT_VERSION, RULES_SNAPSHOT,
+                     json.dumps(features, separators=(",", ":"))))
+                log.info("Opening swing trial sent: %s %s model=%.3f market=%.3f",
+                         ticker, model_direction, model_confidence, target_side_probability)
+
+    # Signal 2: BTC and Kalshi are briefly moving together against the strong
+    # model direction; flag that observed impulse as a possible false move early.
+    if observed_direction != model_direction:
+        phase = "OPEN_FALSE_IMPULSE_TRIAL"
+        if not db.execute(
+                "SELECT 1 FROM kalshi_only_alerts WHERE ticker=? AND phase=?",
+                (ticker, phase)).fetchone():
+            impulse = direction_label(observed_direction)
+            projected = direction_label(model_direction)
+            message = (
+                "🧪 FALSO IMPULSO · POSIBLE GIRO ANTICIPADO · PRUEBA\n"
+                f"🧾 Contrato: {ticker}\n"
+                f"📈 Impulso observado: {impulse} desde USD {open_price:,.2f} "
+                f"hasta USD {current_price:,.2f}; Kalshi YES también se movió "
+                f"{quote_change:+.1%}.\n"
+                f"📊 Probabilidades Kalshi actuales: {actual_odds_text}\n"
+                f"🧭 El modelo proyecta que el impulso podría fallar y favorecer "
+                f"{projected} (confianza experimental {confidence_text}).\n"
+                f"📍 Posible entrada anticipada hacia {projected} cerca de "
+                f"USD {current_price:,.2f}.\n"
+                f"{shared_footer}"
+            )
+            if notify(message, db=db, broadcast=True):
+                db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
+                    (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
+                    VALUES (?,?,?,?,?,?)""",
+                    (ticker, phase, now, model_direction, BOT_VERSION, RULES_SNAPSHOT))
+                db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
+                    (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
+                     status,source,bot_version,rules_snapshot,model_features)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (f"kalshi-cycle:{ticker}:{phase}", ticker, phase,
+                     model_direction, now, close_at, str(current_price), "pending",
+                     "bot_forecast", BOT_VERSION, RULES_SNAPSHOT,
+                     json.dumps(features, separators=(",", ":"))))
+                log.info("Opening false impulse trial sent: %s observed=%s model=%s confidence=%.3f",
+                         ticker, observed_direction, model_direction, model_confidence)
+
+
 def opening_impulse_signal(db, market, now):
+    """Paused legacy pullback alert; retained so its prior records and code remain available."""
+    if not OPENING_IMPULSE_ENABLED:
+        return
     """Wait for BTC's first opening impulse, then estimate the opposite pullback."""
     ticker = market.get("ticker", "")
     if not ticker or not ticker.startswith(SERIES + "-"):
@@ -3336,7 +3508,7 @@ def scan(predictions_enabled=True):
                 journal_opening_quote(db, market, now, opened, closes)
             open_btc.append(market)
             if predictions_enabled:
-                opening_impulse_signal(db, market, now)
+                opening_experimental_signals(db, market, now)
                 if closes-now <= 250:
                     signal(db, market, now, "LAST_5M")
                 
