@@ -1639,15 +1639,26 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
 
 
 def kalshi_large_entry_signal(db, ticker, opened_at, now):
-    """Find only a sharp, historically supported move with room to continue."""
+    """Use the first two minutes and settled-market analogs before any entry alert."""
+    if now-opened_at < 120:
+        return None
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
         ORDER BY observed_at""",
-        (ticker, max(opened_at, now-60), now)).fetchall()
+        (ticker, opened_at, now)).fetchall()
     points = [(float(t), dec(mid)) for t, mid in rows]
     points = [(t, mid) for t, mid in points if mid is not None]
-    if len(points) < 2 or now-points[-1][0] > 10:
+    if len(points) < 4 or now-points[-1][0] > 10:
         return None
+
+    opening_points = [(t, mid) for t, mid in points
+                      if t <= opened_at+120]
+    if (len(opening_points) < 2
+            or opening_points[-1][0]-opening_points[0][0] < 60):
+        return None
+    opening_start_mid = opening_points[0][1]
+    opening_end_mid = opening_points[-1][1]
+
     current_time, current_mid = points[-1]
     prior_candidates = [(t, mid) for t, mid in points
                         if 10 <= now-t <= 45]
@@ -1696,10 +1707,16 @@ def kalshi_large_entry_signal(db, ticker, opened_at, now):
         base = "DOWN" if direction == "UP" else "UP"
         projected_up = projected if direction == "UP" else Decimal("1")-projected
         projected_down = Decimal("1")-projected_up
+        opening_text = (
+            f"Primeros 2 min: UP {opening_start_mid:.0%}→{opening_end_mid:.0%} · "
+            f"DOWN {Decimal('1')-opening_start_mid:.0%}→"
+            f"{Decimal('1')-opening_end_mid:.0%}. "
+        )
         return {
             "base": base,
             "direction": direction,
             "evidence": (
+                f"{opening_text}"
                 f"Probabilidades Kalshi ahora: UP {current_mid:.0%} · "
                 f"DOWN {Decimal('1')-current_mid:.0%}. "
                 f"Estimación a 30s: UP {projected_up:.0%} · "
