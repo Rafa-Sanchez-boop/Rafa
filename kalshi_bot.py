@@ -55,7 +55,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
-    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Possible reversal alerts watch either side gaining at least 5 probability points across two consecutive rising quotes, without requiring the previous favorite to reach 70%; confirmation requires three quotes at 70%. No 80% model-confidence gate; combo rules are separate.",
+    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Possible reversal alerts watch either side gaining at least 5 probability points across two consecutive rising quotes, without requiring the previous favorite to reach 70%; confirmation requires three quotes at 70%. Signal rating is a strength score (100 when Kalshi and Kraken agree, 50 otherwise), never a win probability. No 80% model-confidence gate; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
@@ -1551,7 +1551,7 @@ def previous_contract_path_context(db, opened_at):
 
 
 def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
-                        event, evidence, previous_context, now):
+                        event, evidence, previous_context, now, quality_score=50):
     """Send and persist a separate possible or confirmed reversal alert."""
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
         (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
@@ -1576,11 +1576,15 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
     state = ("Pendiente de confirmación en cotizaciones en vivo."
              if event in ("possible", "predictive")
              else "Confirmado por movimiento consecutivo de cotizaciones YES.")
+    rating = 100 if event == "confirmed" else quality_score
+    rating_label = "FUERTE" if rating == 100 else "TEMPRANA"
     message = (
         f"{headline} · AVISO SEPARADO\n"
         f"🧾 Contrato actual: {ticker}\n"
         f"Sesgo de referencia: {direction_label(base_direction)}\n"
         f"Giro hacia: {label}\n"
+        f"🎯 Calificación de señal: {rating}% · {rating_label} "
+        f"(no es probabilidad de acierto)\n"
         f"{evidence}\n"
         f"{previous_context}\n"
         f"{state} Estimación experimental; no garantiza el próximo movimiento."
@@ -1633,6 +1637,7 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
         change_pp = (current_probability-prior_probability)*100
         return {
             "base": base, "direction": direction,
+            "quality_score": 100 if change_pp >= Decimal("10") and current_time-prior_time <= 20 else 50,
             "evidence": (
                 f"Posible giro {direction}: la probabilidad de {direction} "
                 f"subió de {prior_probability:.0%} a {current_probability:.0%} "
@@ -1678,7 +1683,8 @@ def monitor_kalshi_reversal(db, market, now, opened_at):
     if predicted:
         send_reversal_event(
             db, ticker, "LIVE_15M", predicted["base"], predicted["direction"],
-            "predictive", predicted["evidence"], previous_context, now)
+            "predictive", predicted["evidence"], previous_context, now,
+            predicted["quality_score"])
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
         (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
          phase TEXT NOT NULL, sent_at REAL NOT NULL,
@@ -1954,10 +1960,16 @@ def independent_btc_alerts(db, market, now):
             if trigger_source == "Kraken" else
             f"📈 Cambio YES: 30 s {change:+.1%} · 15 s {recent_change:+.1%}\n"
         )
+        supporting_sources = {source for candidate_direction, _, source in candidates
+                              if candidate_direction == direction}
+        quality_score = 100 if {"Kalshi", "Kraken"} <= supporting_sources else 50
+        rating_label = "FUERTE" if quality_score == 100 else "TEMPRANA"
         message = (
             "🚨 BTC 15M · POSIBLE ENTRADA ANTES DEL IMPULSO\n"
             f"🧾 Contrato: {ticker}\n"
             f"🧭 Posible dirección temprana: {direction_label(direction)}\n"
+            f"🎯 Calificación de señal: {quality_score}% · {rating_label} "
+            f"(no es probabilidad de acierto)\n"
             f"📊 Kalshi ahora: {odds} (la probabilidad del lado señalado aún es {side_probability:.0%})\n"
             f"{source_line}"
             f"{price_line}"
@@ -1969,6 +1981,7 @@ def independent_btc_alerts(db, market, now):
             "spot_change_30s": str(spot_change_30s),
             "spot_change_15s": str(spot_change_15s),
             "yes_mid": str(current_mid),
+            "quality_score": quality_score,
         })
 
     # A false impulse requires a meaningful move followed by a sustained retracement.
