@@ -53,7 +53,7 @@ RULES_SNAPSHOT = json.dumps({
     "series": SERIES, "eth_series": ETH_SERIES,
     "scan_seconds": SCAN_SECONDS, "opening_prediction_delay_seconds": OPENING_REVIEW_SECONDS,
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
-    "signal_rule": "Disable the separate LAST_5M entry alert. Send standalone BTC early-entry and false-impulse alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
+    "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
     "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. False-impulse alerts require a quote impulse followed by a sustained retracement. No 80% model-confidence gate; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
@@ -1709,29 +1709,6 @@ def monitor_kalshi_reversal(db, market, now, opened_at):
             db, ticker, phase, base, direction, "confirmed",
             evidence + f" Aviso anticipado enviado {now-sent_at:.0f}s antes.",
             previous_context, now)
-
-
-def monitor_kalshi_reversal(db, market, now, opened_at):
-    """Compare the previous full contract and live 30-second odds; send separate alerts."""
-    ticker = market.get("ticker", "")
-    if not ticker or opened_at is None:
-        return
-    previous_context = previous_contract_path_context(db, opened_at)
-    if not previous_context:
-        previous_context = (
-            "Contrato anterior: recorrido completo o resultado oficial todavía no disponible."
-        )
-    event = kalshi_probability_reversal(db, ticker, opened_at, now)
-    if event is None:
-        return
-    # If the first scan catches an already-confirmed flip, send the possible notice first.
-    send_reversal_event(
-        db, ticker, "LIVE_15M", event["base"], event["direction"],
-        "possible", event["possible_evidence"], previous_context, now)
-    if event["event"] == "confirmed":
-        send_reversal_event(
-            db, ticker, "LIVE_15M", event["base"], event["direction"],
-            "confirmed", event["evidence"], previous_context, now)
 
 
 def forecast_display(ticker, phase_label, direction, confidence, start, target, projected,
@@ -3524,7 +3501,8 @@ def scan(predictions_enabled=True):
             open_btc.append(market)
             if predictions_enabled:
                 independent_btc_alerts(db, market, now)
-                
+                monitor_kalshi_reversal(db, market, now, opened)
+
                 # The combo alert below remains on its existing independent schedule.
         if eth_payload is not None:
             for market in eth_payload.get("markets", []):
