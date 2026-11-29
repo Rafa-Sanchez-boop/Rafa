@@ -3548,7 +3548,6 @@ def scan(predictions_enabled=True):
                 journal_opening_quote(db, market, now, opened, closes)
             open_btc.append(market)
             if predictions_enabled:
-                independent_btc_alerts(db, market, now)
                 monitor_kalshi_reversal(db, market, now, opened)
 
                 # The combo alert below remains on its existing independent schedule.
