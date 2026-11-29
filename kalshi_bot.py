@@ -22,6 +22,7 @@ SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
 OPENING_REVIEW_SECONDS = 20
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
+COMBO_BTC_DIRECTION_TRIAL_ENABLED = True
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
 COMBO_REVIEW_MIN_PAIRS = 8
 COMBO_POOR_PAIR_ACCURACY = 0.60
@@ -47,6 +48,7 @@ RULES_SNAPSHOT = json.dumps({
     "signal_rule": "At BTC 15-minute opening, wait for the first BTC/USD impulse and use the immediately previous completed Kalshi YES path to estimate the opposite pullback; send a separate forecast 250 seconds before close",
     "opening_prediction_rule": "Wait at least 20 seconds after open for a BTC/USD move of at least 0.01%, then forecast the opposite pullback using the previous complete contract path",
     "combo_rule_version": COMBO_RULE_VERSION,
+    "combo_btc_direction_trial": "shadow-only: compare prior score-sign selector on BTC; never changes active direction",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
     "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement.",
@@ -2559,6 +2561,8 @@ def ensure_combo_forecast_table(db):
 
 def evaluate_combo_reviews(db, now):
     ensure_combo_forecast_table(db)
+    if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
+        ensure_combo_btc_direction_trial_table(db)
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_reviews
         (combo_key TEXT PRIMARY KEY, reviewed_at REAL NOT NULL)""")
     pending = db.execute("""SELECT c.combo_key,c.btc_ticker,c.eth_ticker,
@@ -2580,6 +2584,21 @@ def evaluate_combo_reviews(db, now):
         btc_ok = btc_pred == btc_actual
         eth_ok = eth_pred == eth_actual
         combo_ok = btc_ok and eth_ok
+        trial_row = None
+        if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
+            trial_row = db.execute("""SELECT prior_direction
+                FROM kalshi_combo_btc_direction_trial WHERE combo_key=?""",
+                (combo_key,)).fetchone()
+            if trial_row is not None:
+                prior_direction = trial_row[0]
+                prior_correct = (
+                    int(prior_direction == btc_actual)
+                    if prior_direction in ("UP", "DOWN") else None
+                )
+                db.execute("""UPDATE kalshi_combo_btc_direction_trial
+                    SET actual_direction=?,active_correct=?,prior_correct=?,evaluated_at=?
+                    WHERE combo_key=? AND actual_direction IS NULL""",
+                    (btc_actual, int(btc_ok), prior_correct, now, combo_key))
         if not alert_sent:
             db.execute("INSERT OR IGNORE INTO kalshi_combo_reviews VALUES (?,?)",
                        (combo_key, now))
@@ -2599,13 +2618,32 @@ def evaluate_combo_reviews(db, now):
         total = len(evaluated)
         losses = total-wins
         accuracy = wins/total if total else 0.0
-        message = "\n".join([
+        message_lines = [
             "🏁 RESULTADO OFICIAL DEL COMBO BTC + ETH",
             f"🧾 BTC {btc_ticker}: pronóstico {direction_label(btc_pred)} · oficial {btc_result.upper()} {'✅' if btc_ok else '❌'}",
             f"🧾 ETH {eth_ticker}: pronóstico {direction_label(eth_pred)} · oficial {eth_result.upper()} {'✅' if eth_ok else '❌'}",
             f"🏁 Combo: {'✅ ACERTÓ LAS DOS PATAS' if combo_ok else '❌ NO ACERTÓ EL COMBO'}",
-            f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} ({accuracy:.0%} de combos completos).",
-        ])
+        ]
+        if trial_row is not None:
+            prior_direction = trial_row[0]
+            if prior_direction in ("UP", "DOWN"):
+                message_lines.append(
+                    f"🧪 Prueba BTC (método anterior, solo observación): "
+                    f"{direction_label(prior_direction)} "
+                    f"{'✅' if prior_direction == btc_actual else '❌'} · "
+                    "no cambia la predicción activa."
+                )
+            else:
+                message_lines.append(
+                    "🧪 Prueba BTC (método anterior): se habría abstenido por score neutral."
+                )
+            trial_summary = combo_btc_direction_trial_summary(db)
+            if trial_summary:
+                message_lines.append(trial_summary)
+        message_lines.append(
+            f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} ({accuracy:.0%} de combos completos)."
+        )
+        message = "\n".join(message_lines)
         if alerts_paused():
             db.execute("INSERT OR IGNORE INTO kalshi_combo_reviews VALUES (?,?)",
                        (combo_key, now))
@@ -3101,6 +3139,37 @@ def combo_leg(db, market, now, asset):
         "kraken_score": spot_score,
     }
 
+def ensure_combo_btc_direction_trial_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_btc_direction_trial (
+        combo_key TEXT PRIMARY KEY,
+        ticker TEXT NOT NULL,
+        issued_at REAL NOT NULL,
+        active_direction TEXT NOT NULL,
+        prior_direction TEXT,
+        model_score REAL NOT NULL,
+        actual_direction TEXT,
+        active_correct INTEGER,
+        prior_correct INTEGER,
+        evaluated_at REAL
+    )""")
+
+def combo_btc_direction_trial_summary(db):
+    rows = db.execute("""SELECT prior_direction,active_correct,prior_correct
+        FROM kalshi_combo_btc_direction_trial
+        WHERE actual_direction IN ('UP','DOWN')""").fetchall()
+    completed = len(rows)
+    shadowed = [row for row in rows if row[0] in ("UP", "DOWN")]
+    abstained = completed - len(shadowed)
+    if not shadowed:
+        return None
+    prior_hits = sum(int(row[2]) for row in shadowed)
+    active_hits = sum(int(row[1]) for row in shadowed)
+    return (
+        f"🧪 Prueba BTC en sombra: método anterior {prior_hits}/{len(shadowed)} · "
+        f"regla activa {active_hits}/{len(shadowed)} en los mismos casos; "
+        f"el método anterior se habría abstenido en {abstained}/{completed}."
+    )
+
 def record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, close_at, alert_sent):
     db.execute("""INSERT OR IGNORE INTO kalshi_combo_forecasts
         (combo_key,btc_ticker,eth_ticker,issued_at,close_at,
@@ -3119,6 +3188,8 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     if not (0 < remaining <= COMBO_WINDOW_SECONDS):
         return
     ensure_combo_forecast_table(db)
+    if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
+        ensure_combo_btc_direction_trial_table(db)
     btc_leg = combo_leg(db, btc_market, now, "BTC")
     eth_leg = combo_leg(db, eth_market, now, "ETH")
     if btc_leg is None or eth_leg is None:
@@ -3225,6 +3296,17 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     if not notify(message, db=db, broadcast=True):
         return
     record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
+    if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
+        model_score = float(btc_leg["combo_score"])
+        prior_direction = (
+            None if abs(model_score) < 0.08
+            else ("UP" if model_score > 0 else "DOWN")
+        )
+        db.execute("""INSERT OR IGNORE INTO kalshi_combo_btc_direction_trial
+            (combo_key,ticker,issued_at,active_direction,prior_direction,model_score)
+            VALUES (?,?,?,?,?,?)""",
+            (combo_key, btc_ticker, now, btc_leg["direction"], prior_direction,
+             model_score))
     record_combo_leg_features(db, combo_key, btc_leg, now)
     record_combo_leg_features(db, combo_key, eth_leg, now)
     for leg in (btc_leg, eth_leg):
