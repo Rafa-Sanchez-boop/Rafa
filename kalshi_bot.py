@@ -55,7 +55,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
-    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. False-impulse alerts require a quote impulse followed by a sustained retracement. No 80% model-confidence gate; combo rules are separate.",
+    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Possible reversal alerts use two consecutive opposing quote moves; confirmation requires three quotes at 70%, with a fallback confirmation if a fast jump crosses before the early alert. No 80% model-confidence gate; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
@@ -1601,7 +1601,7 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
         (ticker, max(opened_at, now-45), now)).fetchall()
     points = [(float(t), dec(mid)) for t, mid in rows]
     points = [(t, mid) for t, mid in points if mid is not None]
-    if len(points) < 5 or now-points[-1][0] > 10:
+    if len(points) < 3 or now-points[-1][0] > 10:
         return None
     current_time, current_mid = points[-1]
     prior_candidates = [(t, mid) for t, mid in points
@@ -1620,9 +1620,11 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
             reversal == "DOWN" and current_mid <= Decimal("0.30")):
         return None  # The threshold was already reached; this is no longer an early prediction.
     recent = [(t, mid) for t, mid in points if t >= now-30]
-    if len(recent) < 4 or recent[-1][0]-recent[0][0] < 15:
+    if len(recent) < 3 or recent[-1][0]-recent[0][0] < 10:
         return None
-    changes = [b[1]-a[1] for a, b in zip(recent[-4:], recent[-3:])]
+    # Two consecutive opposing quote moves can trigger the early warning;
+    # waiting for three moves let fast reversals pass between scan cycles.
+    changes = [b[1]-a[1] for a, b in zip(recent[-3:], recent[-2:])]
     rising = reversal == "UP"
     if not all(change > 0 if rising else change < 0 for change in changes):
         return None
@@ -1708,6 +1710,30 @@ def monitor_kalshi_reversal(db, market, now, opened_at):
         send_reversal_event(
             db, ticker, phase, base, direction, "confirmed",
             evidence + f" Aviso anticipado enviado {now-sent_at:.0f}s antes.",
+            previous_context, now)
+
+    # If an abrupt jump crossed the threshold before a predictive alert could
+    # be sent, still notify once the opposite side is sustained in three quotes.
+    for direction in ("UP", "DOWN"):
+        confirmed, evidence = reversal_threshold_confirmed(db, ticker, direction, now)
+        if not confirmed:
+            continue
+        base = "DOWN" if direction == "UP" else "UP"
+        prior_rows = db.execute("""SELECT yes_mid FROM kalshi_only_samples
+            WHERE ticker=? AND observed_at>=? AND observed_at<=?
+            ORDER BY observed_at DESC LIMIT 8""",
+            (ticker, now-45, now-15)).fetchall()
+        prior_probabilities = []
+        for (raw_mid,) in prior_rows:
+            prior_mid = dec(raw_mid)
+            if prior_mid is not None:
+                prior_probabilities.append(
+                    prior_mid if base == "UP" else Decimal("1")-prior_mid)
+        if not prior_probabilities or max(prior_probabilities) < Decimal("0.70"):
+            continue
+        send_reversal_event(
+            db, ticker, "LIVE_15M", base, direction, "confirmed",
+            evidence + " El giro ya estaba sostenido cuando se detectó; la transición fue rápida.",
             previous_context, now)
 
 
