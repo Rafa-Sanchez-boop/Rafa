@@ -21,12 +21,11 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
 OPENING_REVIEW_SECONDS = 20
-OPENING_IMPULSE_ENABLED = False  # Paused, retained for history; new signals use separate trial phases.
-OPENING_TRIAL_MIN_CONFIDENCE = 0.80
-OPENING_TRIAL_MIN_MODEL_SAMPLES = 100
-OPENING_TRIAL_MIN_VALIDATION_SAMPLES = 20
-OPENING_TRIAL_MIN_BALANCED_ACCURACY = 0.62
-OPENING_TRIAL_LOW_SIDE_PROBABILITY = Decimal("0.35")
+OPENING_IMPULSE_ENABLED = False  # Legacy opening signal remains paused.
+EARLY_ENTRY_MIN_MOVE = Decimal("0.015")
+EARLY_ENTRY_MIN_RECENT_MOVE = Decimal("0.004")
+FALSE_IMPULSE_MIN_MOVE = Decimal("0.025")
+FALSE_IMPULSE_MIN_RETRACE = Decimal("0.010")
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
 COMBO_BTC_DIRECTION_TRIAL_ENABLED = False
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
@@ -43,7 +42,7 @@ COMBO_MIN_SETTLED = 30
 COMBO_MIN_JOINT_ACCURACY = 0.90
 COMBO_MIN_MARKET_PROBABILITY = Decimal("0.895")  # Displayed as 90% in whole-percent combo alerts
 MIN_VOLUME = Decimal("0")
-BOT_VERSION = os.getenv("BOT_VERSION", "rafa-opening-swing-false-impulse-trial-v1")
+BOT_VERSION = os.getenv("BOT_VERSION", "rafa-independent-false-impulse-early-entry-v1")
 PANEL_URL = os.getenv("RAFA_PANEL_URL", "").rstrip("/")
 PANEL_SECRET = os.getenv("RAFA_PANEL_SECRET", "")
 PANEL_SITES_AUTH = os.getenv("RAFA_PANEL_SITES_AUTH", "")
@@ -51,9 +50,9 @@ RULES_SNAPSHOT = json.dumps({
     "series": SERIES, "eth_series": ETH_SERIES,
     "scan_seconds": SCAN_SECONDS, "opening_prediction_delay_seconds": OPENING_REVIEW_SECONDS,
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
-    "signal_rule": "Pause the former opening pullback alert without deleting it. Trial two independent opening forecasts: early low-probability-side swing and possible false impulse against a validated adaptive model; track each phase separately.",
-    "opening_trial": {"min_model_confidence": OPENING_TRIAL_MIN_CONFIDENCE, "min_model_samples": OPENING_TRIAL_MIN_MODEL_SAMPLES, "min_validation_samples": OPENING_TRIAL_MIN_VALIDATION_SAMPLES, "min_balanced_accuracy": OPENING_TRIAL_MIN_BALANCED_ACCURACY, "low_side_probability_max": str(OPENING_TRIAL_LOW_SIDE_PROBABILITY), "phases": ["OPEN_SWING_TRIAL", "OPEN_FALSE_IMPULSE_TRIAL"]},
-    "opening_prediction_rule": "Only send separately tracked experimental swing or false-impulse alerts when the adaptive model has sufficient samples and validation; show current Kalshi odds separately from model confidence.",
+    "signal_rule": "Disable the separate LAST_5M entry alert. Send standalone BTC early-entry and false-impulse alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
+    "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
+    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. False-impulse alerts require a quote impulse followed by a sustained retracement. No 80% model-confidence gate; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
@@ -1851,167 +1850,131 @@ def learned_signal(db, market, now):
              ticker, direction, basis)
 
 
-def opening_experimental_signals(db, market, now):
-    """Send two independently tracked, early opening forecasts from a validated BTC model."""
+def independent_btc_alerts(db, market, now):
+    """Send standalone, per-contract BTC early-entry and false-impulse alerts."""
     ticker = market.get("ticker", "")
     if not ticker or not ticker.startswith(SERIES + "-"):
         return
-    opened_at = ts(market.get("open_time"))
-    close_at = ts(market.get("close_time"))
+    opened_at, close_at = ts(market.get("open_time")), ts(market.get("close_time"))
     if opened_at is None or close_at is None or not (opened_at <= now < close_at):
         return
-    elapsed = now-opened_at
-    if not (OPENING_REVIEW_SECONDS <= elapsed <= 300):
-        return
-    if kraken_last_quote is None or now-kraken_last_quote[0] > 15:
-        return
-
-    # Both trial types use the same out-of-sample model basis, but are emitted
-    # and evaluated under different phases so their results never get mixed.
-    learned = learned_direction(db, market, "BTC", now, "EARLY_5M")
-    if learned is None:
-        return
-    _, features, _, _, _ = learned
-    model = adaptive_model_prediction(db, features, now)
-    if model is None:
-        return
-    model_direction, probability_up, model_samples, validation_accuracy = model
-    model_confidence = max(probability_up, 1.0-probability_up)
-    model_row = db.execute(
-        "SELECT model_json FROM adaptive_models WHERE name='btc_direction'").fetchone()
-    if not model_row:
-        return
-    try:
-        validation_samples = int(json.loads(model_row[0]).get("validation_samples", 0))
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return
-    if (model_confidence < OPENING_TRIAL_MIN_CONFIDENCE
-            or model_samples < OPENING_TRIAL_MIN_MODEL_SAMPLES
-            or validation_samples < OPENING_TRIAL_MIN_VALIDATION_SAMPLES
-            or validation_accuracy < OPENING_TRIAL_MIN_BALANCED_ACCURACY):
-        return
-
     q = quote(market)
     if q is None:
         return
     current_mid = q[2]
-    current_price = kraken_last_quote[1]
-    opening = db.execute("""SELECT kraken_usd,yes_mid,observed_at
-        FROM kalshi_opening_journal WHERE ticker=? ORDER BY observed_at LIMIT 1""",
-        (ticker,)).fetchone()
-    if opening and opening[0]:
-        open_price = dec(opening[0])
-        open_mid = dec(opening[1])
-    else:
-        opening_samples = [(t, price) for t, price in kraken_samples
-                           if opened_at <= t <= now]
-        if not opening_samples:
+    points = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
+        WHERE ticker=? AND observed_at>=? ORDER BY observed_at""",
+        (ticker, now-65)).fetchall()
+    path = [(float(t), dec(value)) for t, value in points if dec(value) is not None]
+    if len(path) < 6:
+        return
+    current_mid = path[-1][1]
+
+    def record_alert(phase, direction, title, message, features):
+        if db.execute("SELECT 1 FROM kalshi_only_alerts WHERE ticker=? AND phase=?",
+                      (ticker, phase)).fetchone():
             return
-        open_price = opening_samples[0][1]
-        first_quote = db.execute("""SELECT yes_mid FROM kalshi_only_samples
-            WHERE ticker=? AND observed_at>=? ORDER BY observed_at LIMIT 1""",
-            (ticker, opened_at)).fetchone()
-        open_mid = dec(first_quote[0]) if first_quote else None
-    if open_price is None or open_price <= 0 or open_mid is None:
+        if not notify(message, db=db, broadcast=True):
+            return
+        db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
+            (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
+            VALUES (?,?,?,?,?,?)""",
+            (ticker, phase, now, direction, BOT_VERSION, RULES_SNAPSHOT))
+        db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
+            (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
+             status,source,bot_version,rules_snapshot,model_features)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (f"kalshi-cycle:{ticker}:{phase}", ticker, phase, direction, now,
+             close_at, str(kraken_last_quote[1]) if kraken_last_quote else None,
+             "pending", "bot_forecast", BOT_VERSION, RULES_SNAPSHOT,
+             json.dumps(features, separators=(",", ":"))))
+        log.info("Independent BTC %s alert sent: %s %s", phase, ticker, direction)
+
+    base = next(((t, value) for t, value in reversed(path) if t <= now-30), None)
+    recent = [(t, value) for t, value in path if t >= now-15]
+    if base and 20 <= now-base[0] <= 40 and len(recent) >= 3:
+        change = current_mid-base[1]
+        recent_change = current_mid-recent[0][1]
+        direction = "UP" if change > 0 else "DOWN" if change < 0 else None
+        if direction:
+            last_points = path[-5:]
+            steps = [b[1]-a[1] for a, b in zip(last_points, last_points[1:])]
+            aligned_steps = sum(step > Decimal("0.0005") if direction == "UP"
+                                else step < Decimal("-0.0005") for step in steps)
+            trend_confirmed = (len(steps) >= 2
+                               and aligned_steps >= max(2, len(steps)-1))
+            spot_confirmed = False
+            if kraken_last_quote and now-kraken_last_quote[0] <= 15:
+                spot_base = next(((t, price) for t, price in reversed(kraken_samples)
+                                  if t <= now-30), None)
+                if spot_base and 20 <= now-spot_base[0] <= 40:
+                    spot_change = (kraken_last_quote[1]-spot_base[1])/spot_base[1]
+                    spot_confirmed = (
+                        spot_change >= Decimal("0.00008") if direction == "UP"
+                        else spot_change <= Decimal("-0.00008"))
+            if (abs(change) >= EARLY_ENTRY_MIN_MOVE
+                    and abs(recent_change) >= EARLY_ENTRY_MIN_RECENT_MOVE
+                    and ((direction == "UP" and recent_change > 0)
+                         or (direction == "DOWN" and recent_change < 0))
+                    and (trend_confirmed or spot_confirmed)):
+                odds = f"UP {current_mid:.0%} · DOWN {1-current_mid:.0%}"
+                entry_price = (kraken_last_quote[1] if kraken_last_quote
+                               and now-kraken_last_quote[0] <= 15 else None)
+                price_line = (f"₿ BTC/USD Kraken: USD {entry_price:,.2f}\n"
+                              if entry_price is not None else "")
+                message = (
+                    "🚨 BTC 15M · ENTRADA ANTICIPADA\n"
+                    f"🧾 Contrato: {ticker}\n"
+                    f"🧭 Posible movimiento inicial: {direction_label(direction)}\n"
+                    f"📊 Kalshi ahora: {odds}\n"
+                    f"📈 Cambio YES en 30 s: {change:+.1%}; últimos 15 s: {recent_change:+.1%}\n"
+                    f"{price_line}"
+                    "Señal temprana por aceleración del movimiento; puede fallar o revertirse."
+                )
+                record_alert("EARLY_ENTRY", direction, "Entrada anticipada", message, {
+                    "yes_change_30s": str(change), "yes_change_15s": str(recent_change),
+                    "trend_confirmed": trend_confirmed, "spot_confirmed": spot_confirmed,
+                    "yes_mid": str(current_mid),
+                })
+
+    # A false impulse requires a meaningful move followed by a sustained retracement.
+    impulse_points = path[:-1]
+    if len(impulse_points) < 6:
         return
-
-    btc_change = current_price-open_price
-    quote_change = current_mid-open_mid
-    if (abs(btc_change) < open_price*Decimal("0.0001")
-            or abs(quote_change) < Decimal("0.005")):
-        return
-    observed_direction = "UP" if btc_change > 0 else "DOWN"
-    quote_direction = "UP" if quote_change > 0 else "DOWN"
-    if observed_direction != quote_direction:
-        return
-
-    target_side_probability = (current_mid if model_direction == "UP"
-                               else Decimal("1")-current_mid)
-    confidence_text = f"{model_confidence:.0%}"
-    validation_text = f"{validation_accuracy:.0%}"
-    actual_odds_text = f"UP {current_mid:.0%} · DOWN {1-current_mid:.0%}"
-    minute_text = f"{int(elapsed)//60:02d}:{int(elapsed)%60:02d}"
-    shared_footer = (
-        f"📊 Validación histórica del modelo: {validation_text} "
-        f"(n={model_samples}; validación n={validation_samples}).\n"
-        f"⏳ Minuto del contrato: {minute_text}\n"
-        "Proyección experimental; la confianza del modelo no es la cotización actual de Kalshi."
-    )
-
-    # Signal 1: the model favors a side that Kalshi still prices as unlikely,
-    # while the live BTC/YES move has begun in that same direction.
-    if (observed_direction == model_direction
-            and target_side_probability <= OPENING_TRIAL_LOW_SIDE_PROBABILITY):
-        phase = "OPEN_SWING_TRIAL"
-        if not db.execute(
-                "SELECT 1 FROM kalshi_only_alerts WHERE ticker=? AND phase=?",
-                (ticker, phase)).fetchone():
-            side = direction_label(model_direction)
-            message = (
-                "🧪 GIRO FUERTE ANTICIPADO · PRUEBA\n"
-                f"🧾 Contrato: {ticker}\n"
-                f"📊 Probabilidades Kalshi actuales: {actual_odds_text}\n"
-                f"🧭 Modelo: posible movimiento fuerte hacia {side} "
-                f"(confianza experimental {confidence_text})\n"
-                f"📍 Posible entrada anticipada cerca de USD {current_price:,.2f}\n"
-                f"El lado proyectado sigue por debajo de 35% en Kalshi "
-                f"({target_side_probability:.0%}); el movimiento podría no sostenerse.\n"
-                f"{shared_footer}"
-            )
-            if notify(message, db=db, broadcast=True):
-                db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
-                    (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
-                    VALUES (?,?,?,?,?,?)""",
-                    (ticker, phase, now, model_direction, BOT_VERSION, RULES_SNAPSHOT))
-                db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
-                    (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
-                     status,source,bot_version,rules_snapshot,model_features)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (f"kalshi-cycle:{ticker}:{phase}", ticker, phase,
-                     model_direction, now, close_at, str(current_price), "pending",
-                     "bot_forecast", BOT_VERSION, RULES_SNAPSHOT,
-                     json.dumps(features, separators=(",", ":"))))
-                log.info("Opening swing trial sent: %s %s model=%.3f market=%.3f",
-                         ticker, model_direction, model_confidence, target_side_probability)
-
-    # Signal 2: BTC and Kalshi are briefly moving together against the strong
-    # model direction; flag that observed impulse as a possible false move early.
-    if observed_direction != model_direction:
-        phase = "OPEN_FALSE_IMPULSE_TRIAL"
-        if not db.execute(
-                "SELECT 1 FROM kalshi_only_alerts WHERE ticker=? AND phase=?",
-                (ticker, phase)).fetchone():
-            impulse = direction_label(observed_direction)
-            projected = direction_label(model_direction)
-            message = (
-                "🧪 FALSO IMPULSO · POSIBLE GIRO ANTICIPADO · PRUEBA\n"
-                f"🧾 Contrato: {ticker}\n"
-                f"📈 Impulso observado: {impulse} desde USD {open_price:,.2f} "
-                f"hasta USD {current_price:,.2f}; Kalshi YES también se movió "
-                f"{quote_change:+.1%}.\n"
-                f"📊 Probabilidades Kalshi actuales: {actual_odds_text}\n"
-                f"🧭 El modelo proyecta que el impulso podría fallar y favorecer "
-                f"{projected} (confianza experimental {confidence_text}).\n"
-                f"📍 Posible entrada anticipada hacia {projected} cerca de "
-                f"USD {current_price:,.2f}.\n"
-                f"{shared_footer}"
-            )
-            if notify(message, db=db, broadcast=True):
-                db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
-                    (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
-                    VALUES (?,?,?,?,?,?)""",
-                    (ticker, phase, now, model_direction, BOT_VERSION, RULES_SNAPSHOT))
-                db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
-                    (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
-                     status,source,bot_version,rules_snapshot,model_features)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (f"kalshi-cycle:{ticker}:{phase}", ticker, phase,
-                     model_direction, now, close_at, str(current_price), "pending",
-                     "bot_forecast", BOT_VERSION, RULES_SNAPSHOT,
-                     json.dumps(features, separators=(",", ":"))))
-                log.info("Opening false impulse trial sent: %s observed=%s model=%s confidence=%.3f",
-                         ticker, observed_direction, model_direction, model_confidence)
-
+    recent_steps = [b[1]-a[1] for a, b in zip(path[-5:], path[-4:])]
+    for impulse_direction in ("UP", "DOWN"):
+        if impulse_direction == "UP":
+            extreme_time, extreme = max(impulse_points, key=lambda item: item[1])
+            origin = impulse_points[0][1]
+            impulse = extreme-origin
+            retrace = extreme-current_mid
+            reversing = [step < Decimal("-0.0005") for step in recent_steps]
+        else:
+            extreme_time, extreme = min(impulse_points, key=lambda item: item[1])
+            origin = impulse_points[0][1]
+            impulse = origin-extreme
+            retrace = current_mid-extreme
+            reversing = [step > Decimal("0.0005") for step in recent_steps]
+        if (now-extreme_time < 5 or now-extreme_time > 45
+                or impulse < FALSE_IMPULSE_MIN_MOVE
+                or retrace < FALSE_IMPULSE_MIN_RETRACE
+                or sum(reversing) < 2):
+            continue
+        reversal_direction = "DOWN" if impulse_direction == "UP" else "UP"
+        message = (
+            "⚠️ BTC 15M · FALSO IMPULSO\n"
+            f"🧾 Contrato: {ticker}\n"
+            f"📈 El impulso {direction_label(impulse_direction)} perdió fuerza: "
+            f"Kalshi YES retrocedió {retrace:.1%} desde el extremo.\n"
+            f"📊 Kalshi ahora: UP {current_mid:.0%} · DOWN {1-current_mid:.0%}\n"
+            f"🔄 Posible giro hacia {direction_label(reversal_direction)}.\n"
+            "La pérdida de fuerza puede ser temporal; no confirma el cierre."
+        )
+        record_alert("FALSE_IMPULSE", reversal_direction, "Falso impulso", message, {
+            "impulse_direction": impulse_direction, "impulse_size": str(impulse),
+            "retrace": str(retrace), "yes_mid": str(current_mid),
+        })
+        break
 
 def opening_impulse_signal(db, market, now):
     """Paused legacy pullback alert; retained so its prior records and code remain available."""
@@ -2837,6 +2800,13 @@ def check_results(db, now):
                             note='Direction scored against Kalshi official settlement.'
                         WHERE id=? AND status='pending'""",
                         (actual_direction, now, final_status, feedback_id))
+            elif phase in ("EARLY_ENTRY", "FALSE_IMPULSE"):
+                feedback_id = f"kalshi-cycle:{ticker}:{phase}"
+                db.execute("""UPDATE kalshi_prediction_feedback
+                    SET actual_direction=?, evaluated_at=?, status='evaluated',
+                        note='Standalone alert direction scored against Kalshi official settlement.'
+                    WHERE id=? AND status='pending'""",
+                    (actual_direction, now, feedback_id))
             correct = (direction == "UP" and result == "yes") or (
                 direction == "DOWN" and result == "no")
             notify(f"🧠 BTC — REVISIÓN DE PREDICCIÓN\n🧾 {ticker}\n"
@@ -3508,11 +3478,9 @@ def scan(predictions_enabled=True):
                 journal_opening_quote(db, market, now, opened, closes)
             open_btc.append(market)
             if predictions_enabled:
-                opening_experimental_signals(db, market, now)
-                if closes-now <= 250:
-                    signal(db, market, now, "LAST_5M")
+                independent_btc_alerts(db, market, now)
                 
-                # The next-contract forecast is sent as soon as its prior official result is available.
+                # The combo alert below remains on its existing independent schedule.
         if eth_payload is not None:
             for market in eth_payload.get("markets", []):
                 ticker = market.get("ticker", "")
