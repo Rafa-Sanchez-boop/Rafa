@@ -34,6 +34,9 @@ COMBO_DEFAULT_WEIGHTS = {
 COMBO_QUALITY_FILTERS_ENABLED = False
 COMBO_MIN_SETTLED = 30
 COMBO_MIN_JOINT_ACCURACY = 0.90
+COMBO_REVERSAL_MIN_PROBABILITY = Decimal("0.70")
+COMBO_REVERSAL_REQUIRED_QUOTES = 3
+COMBO_REVERSAL_MAX_QUOTE_GAP_SECONDS = 15
 COMBO_MIN_MARKET_PROBABILITY = Decimal("0.895")  # Displayed as 90% in whole-percent combo alerts
 MIN_VOLUME = Decimal("0")
 BOT_VERSION = os.getenv("BOT_VERSION", "rafa-first-impulse-open-250s-combo-v1")
@@ -49,7 +52,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
-    "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement.",
+    "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement. Experimental reversal alert: opposite Kalshi side at 70% or more for 3 consecutive quotes; score separately from the original forecast.",
     "combo_quality_gate": "Paused; preserve confidence and settlement data for evaluation without suppressing combo alerts",
     "learning": "Every 3 hours, review combo-only accuracy from official BTC/ETH settlements; after enough examples, fit bounded per-asset weights and keep every accepted version in persistent history",
     "combo_learning_minimums": {"recent_pairs": COMBO_REVIEW_MIN_PAIRS, "training_legs": COMBO_TRAIN_MIN_LEGS, "poor_pair_accuracy": COMBO_POOR_PAIR_ACCURACY},
@@ -2539,6 +2542,111 @@ def maybe_adapt_combo_weights(db, now):
                  asset, new_version)
 
 
+def ensure_combo_reversal_shadow_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_reversal_shadow
+        (combo_key TEXT NOT NULL, asset TEXT NOT NULL, ticker TEXT NOT NULL,
+         initial_direction TEXT NOT NULL, latest_direction TEXT NOT NULL,
+         confirmed_probability TEXT, confirmation_count INTEGER NOT NULL DEFAULT 0,
+         reversal_at REAL, reversal_alert_sent INTEGER NOT NULL DEFAULT 0,
+         actual_direction TEXT, initial_correct INTEGER, shadow_correct INTEGER,
+         evaluated_at REAL, PRIMARY KEY(combo_key,asset))""")
+
+
+def sustained_combo_reversal(db, ticker, initial_direction, now):
+    opposite = "DOWN" if initial_direction == "UP" else "UP"
+    rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
+        WHERE ticker=? AND observed_at<=?
+        ORDER BY observed_at DESC LIMIT ?""",
+        (ticker, now, COMBO_REVERSAL_REQUIRED_QUOTES)).fetchall()
+    if len(rows) < COMBO_REVERSAL_REQUIRED_QUOTES:
+        return None
+    rows = list(reversed(rows))
+    times = [float(row[0]) for row in rows]
+    if now-times[-1] > COMBO_REVERSAL_MAX_QUOTE_GAP_SECONDS:
+        return None
+    if any(right-left > COMBO_REVERSAL_MAX_QUOTE_GAP_SECONDS
+           for left, right in zip(times, times[1:])):
+        return None
+    probabilities = []
+    for _, raw_mid in rows:
+        mid = dec(raw_mid)
+        if mid is None or not Decimal(0) < mid < Decimal(1):
+            return None
+        probability = mid if opposite == "UP" else Decimal(1)-mid
+        probabilities.append(probability)
+    if any(p < COMBO_REVERSAL_MIN_PROBABILITY for p in probabilities):
+        return None
+    return opposite, min(probabilities)
+
+
+def track_combo_reversals(db, combo_key, btc_market, eth_market, now):
+    ensure_combo_reversal_shadow_table(db)
+    for asset, market in (("BTC", btc_market), ("ETH", eth_market)):
+        row = db.execute("""SELECT ticker,initial_direction,latest_direction,
+                confirmed_probability,reversal_at,reversal_alert_sent
+            FROM kalshi_combo_reversal_shadow
+            WHERE combo_key=? AND asset=?""", (combo_key, asset)).fetchone()
+        if row is None:
+            continue
+        ticker, initial, latest, probability, reversal_at, alert_sent = row
+        if reversal_at is None:
+            confirmed = sustained_combo_reversal(db, ticker, initial, now)
+            if confirmed is not None:
+                latest, probability = confirmed
+                db.execute("""UPDATE kalshi_combo_reversal_shadow
+                    SET latest_direction=?,confirmed_probability=?,
+                        confirmation_count=?,reversal_at=?
+                    WHERE combo_key=? AND asset=? AND reversal_at IS NULL""",
+                    (latest, str(probability), COMBO_REVERSAL_REQUIRED_QUOTES,
+                     now, combo_key, asset))
+                if db.execute("SELECT changes()").fetchone()[0]:
+                    log.warning(
+                        "Combo reversal confirmed in trial: %s %s -> %s at %.1f%% "
+                        "for %d consecutive quotes",
+                        ticker, initial, latest, float(probability*100),
+                        COMBO_REVERSAL_REQUIRED_QUOTES)
+                row = db.execute("""SELECT ticker,initial_direction,latest_direction,
+                        confirmed_probability,reversal_at,reversal_alert_sent
+                    FROM kalshi_combo_reversal_shadow
+                    WHERE combo_key=? AND asset=?""", (combo_key, asset)).fetchone()
+                ticker, initial, latest, probability, reversal_at, alert_sent = row
+        if reversal_at is not None and not alert_sent:
+            probability_pct = float(dec(probability) or Decimal(0))*100
+            message = (
+                "⚠️ GIRO CONFIRMADO · PRUEBA\n"
+                f"{asset}: {direction_label(initial)} → {direction_label(latest)}\n"
+                f"Kalshi sostuvo el lado nuevo en {probability_pct:.0f}% o más "
+                f"durante {COMBO_REVERSAL_REQUIRED_QUOTES} cotizaciones seguidas.\n"
+                "La predicción inicial queda registrada y ambas se comparan al cierre."
+            )
+            if notify(message, db=db, broadcast=True):
+                db.execute("""UPDATE kalshi_combo_reversal_shadow
+                    SET reversal_alert_sent=1 WHERE combo_key=? AND asset=?""",
+                    (combo_key, asset))
+
+
+def combo_reversal_trial_summary(db):
+    rows = db.execute("""SELECT combo_key,asset,initial_direction,latest_direction,
+            actual_direction FROM kalshi_combo_reversal_shadow
+        WHERE actual_direction IS NOT NULL AND evaluated_at IS NOT NULL""").fetchall()
+    grouped = {}
+    for combo_key, asset, initial, latest, actual in rows:
+        grouped.setdefault(combo_key, {})[asset] = (initial, latest, actual)
+    comparable = [legs for legs in grouped.values()
+                  if "BTC" in legs and "ETH" in legs]
+    if not comparable:
+        return ""
+    original_hits = sum(
+        legs["BTC"][0] == legs["BTC"][2] and legs["ETH"][0] == legs["ETH"][2]
+        for legs in comparable)
+    shadow_hits = sum(
+        legs["BTC"][1] == legs["BTC"][2] and legs["ETH"][1] == legs["ETH"][2]
+        for legs in comparable)
+    total = len(comparable)
+    return (f"🧪 Prueba de giros acumulada (n={total} combos): "
+            f"original {original_hits}/{total} · con giros {shadow_hits}/{total}.")
+
+
 def ensure_combo_forecast_table(db):
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_forecasts
         (combo_key TEXT PRIMARY KEY, btc_ticker TEXT NOT NULL, eth_ticker TEXT NOT NULL,
@@ -2556,6 +2664,7 @@ def ensure_combo_forecast_table(db):
         db.execute("""ALTER TABLE kalshi_combo_forecasts
             ADD COLUMN combo_version TEXT NOT NULL DEFAULT 'legacy'""")
     ensure_combo_learning_tables(db)
+    ensure_combo_reversal_shadow_table(db)
 
 def evaluate_combo_reviews(db, now):
     ensure_combo_forecast_table(db)
@@ -2580,6 +2689,32 @@ def evaluate_combo_reviews(db, now):
         btc_ok = btc_pred == btc_actual
         eth_ok = eth_pred == eth_actual
         combo_ok = btc_ok and eth_ok
+        reversal_result_lines = []
+        if alert_sent:
+            ensure_combo_reversal_shadow_table(db)
+            shadow_rows = db.execute("""SELECT asset,initial_direction,latest_direction,
+                    confirmed_probability,reversal_at
+                FROM kalshi_combo_reversal_shadow WHERE combo_key=?""",
+                (combo_key,)).fetchall()
+            for asset, initial, latest, probability, reversal_at in shadow_rows:
+                actual = btc_actual if asset == "BTC" else eth_actual
+                initial_correct = int(initial == actual)
+                shadow_correct = int(latest == actual)
+                db.execute("""UPDATE kalshi_combo_reversal_shadow
+                    SET actual_direction=?,initial_correct=?,shadow_correct=?,evaluated_at=?
+                    WHERE combo_key=? AND asset=?""",
+                    (actual, initial_correct, shadow_correct, now, combo_key, asset))
+                if reversal_at is None:
+                    reversal_result_lines.append(
+                        f"🧪 Prueba {asset}: sin giro confirmado; conserva "
+                        f"{direction_label(initial)}.")
+                else:
+                    probability_pct = float(dec(probability) or Decimal(0))*100
+                    reversal_result_lines.append(
+                        f"🧪 Prueba {asset}: {direction_label(initial)} → "
+                        f"{direction_label(latest)} · Kalshi sostuvo "
+                        f"{probability_pct:.0f}% ×{COMBO_REVERSAL_REQUIRED_QUOTES} · "
+                        f"{'✅' if shadow_correct else '❌'} al cierre.")
         if not alert_sent:
             db.execute("INSERT OR IGNORE INTO kalshi_combo_reviews VALUES (?,?)",
                        (combo_key, now))
@@ -2599,13 +2734,19 @@ def evaluate_combo_reviews(db, now):
         total = len(evaluated)
         losses = total-wins
         accuracy = wins/total if total else 0.0
-        message = "\n".join([
+        message_lines = [
             "🏁 RESULTADO OFICIAL DEL COMBO BTC + ETH",
             f"🧾 BTC {btc_ticker}: pronóstico {direction_label(btc_pred)} · oficial {btc_result.upper()} {'✅' if btc_ok else '❌'}",
             f"🧾 ETH {eth_ticker}: pronóstico {direction_label(eth_pred)} · oficial {eth_result.upper()} {'✅' if eth_ok else '❌'}",
             f"🏁 Combo: {'✅ ACERTÓ LAS DOS PATAS' if combo_ok else '❌ NO ACERTÓ EL COMBO'}",
-            f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} ({accuracy:.0%} de combos completos).",
-        ])
+        ]
+        message_lines.extend(reversal_result_lines)
+        reversal_summary = combo_reversal_trial_summary(db)
+        if reversal_summary:
+            message_lines.append(reversal_summary)
+        message_lines.append(
+            f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} ({accuracy:.0%} de combos completos).")
+        message = "\n".join(message_lines)
         if alerts_paused():
             db.execute("INSERT OR IGNORE INTO kalshi_combo_reviews VALUES (?,?)",
                        (combo_key, now))
@@ -3119,14 +3260,19 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     if not (0 < remaining <= COMBO_WINDOW_SECONDS):
         return
     ensure_combo_forecast_table(db)
+    btc_ticker, eth_ticker = btc_market.get("ticker"), eth_market.get("ticker")
+    if not btc_ticker or not eth_ticker:
+        return
+    combo_key = str(btc_ticker) + "|" + str(eth_ticker)
+    existing = db.execute("""SELECT btc_direction,eth_direction,alert_sent
+        FROM kalshi_combo_forecasts WHERE combo_key=?""", (combo_key,)).fetchone()
+    if existing:
+        if existing[2]:
+            track_combo_reversals(db, combo_key, btc_market, eth_market, now)
+        return
     btc_leg = combo_leg(db, btc_market, now, "BTC")
     eth_leg = combo_leg(db, eth_market, now, "ETH")
     if btc_leg is None or eth_leg is None:
-        return
-    combo_key = btc_leg["ticker"] + "|" + eth_leg["ticker"]
-    ensure_combo_forecast_table(db)
-    if db.execute("SELECT 1 FROM kalshi_combo_forecasts WHERE combo_key=?",
-                  (combo_key,)).fetchone():
         return
     btc_market_probability = (btc_leg["yes_mid"] if btc_leg["direction"] == "UP"
                               else Decimal("1")-btc_leg["yes_mid"])
@@ -3225,6 +3371,12 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     if not notify(message, db=db, broadcast=True):
         return
     record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
+    ensure_combo_reversal_shadow_table(db)
+    for asset, leg in (("BTC", btc_leg), ("ETH", eth_leg)):
+        db.execute("""INSERT OR IGNORE INTO kalshi_combo_reversal_shadow
+            (combo_key,asset,ticker,initial_direction,latest_direction)
+            VALUES (?,?,?,?,?)""",
+            (combo_key, asset, leg["ticker"], leg["direction"], leg["direction"]))
     record_combo_leg_features(db, combo_key, btc_leg, now)
     record_combo_leg_features(db, combo_key, eth_leg, now)
     for leg in (btc_leg, eth_leg):
