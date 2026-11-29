@@ -22,7 +22,7 @@ SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
 OPENING_REVIEW_SECONDS = 20
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
-COMBO_BTC_DIRECTION_TRIAL_ENABLED = False
+COMBO_BTC_DIRECTION_TRIAL_ENABLED = True
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
 COMBO_REVIEW_MIN_PAIRS = 8
 COMBO_POOR_PAIR_ACCURACY = 0.60
@@ -48,7 +48,7 @@ RULES_SNAPSHOT = json.dumps({
     "signal_rule": "At BTC 15-minute opening, wait for the first BTC/USD impulse and use the immediately previous completed Kalshi YES path to estimate the opposite pullback; send a separate forecast 250 seconds before close",
     "opening_prediction_rule": "Wait at least 20 seconds after open for a BTC/USD move of at least 0.01%, then forecast the opposite pullback using the previous complete contract path",
     "combo_rule_version": COMBO_RULE_VERSION,
-    "combo_btc_direction_trial": "disabled; previous active BTC direction rule retained",
+    "combo_btc_direction_trial": "shadow-only: compare prior score-sign selector on BTC; never changes active direction",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
     "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement.",
