@@ -55,7 +55,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
-    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Possible reversal alerts watch either side gaining at least 5 probability points across two consecutive rising quotes, without requiring the previous favorite to reach 70%; confirmation requires three quotes at 70%. Signal rating is a strength score (100 when Kalshi and Kraken agree, 50 otherwise), never a win probability. No 80% model-confidence gate; combo rules are separate.",
+    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project an 80% destination from live momentum before the opposite side reaches 70%; confirmation is sent as the side crosses 70% with the latest quote still rising, without waiting for three readings. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
@@ -1551,8 +1551,8 @@ def previous_contract_path_context(db, opened_at):
 
 
 def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
-                        event, evidence, previous_context, now, quality_score=50):
-    """Send and persist a separate possible or confirmed reversal alert."""
+                        event, evidence, previous_context, now):
+    """Send and persist separate early-estimate and observed-reversal alerts."""
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
         (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
          phase TEXT NOT NULL, sent_at REAL NOT NULL,
@@ -1573,21 +1573,21 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
     headline = ("🔮 BTC — POSIBLE GIRO ANTICIPADO"
                 if event in ("possible", "predictive")
                 else "🔄 BTC — GIRO CONFIRMADO")
-    state = ("Pendiente de confirmación en cotizaciones en vivo."
-             if event in ("possible", "predictive")
-             else "Confirmado por movimiento consecutivo de cotizaciones YES.")
-    rating = 100 if event == "confirmed" else quality_score
-    rating_label = "FUERTE" if rating == 100 else "TEMPRANA"
+    status = (
+        "🎯 Estado: GIRO CONFIRMADO · 100% OBSERVADO "
+        "(estado del giro detectado, no probabilidad de cierre).\n"
+        if event == "confirmed" else
+        "🎯 Estado: PROYECCIÓN ANTICIPADA (estimación, aún sin confirmar).\n"
+    )
     message = (
         f"{headline} · AVISO SEPARADO\n"
         f"🧾 Contrato actual: {ticker}\n"
         f"Sesgo de referencia: {direction_label(base_direction)}\n"
         f"Giro hacia: {label}\n"
-        f"🎯 Calificación de señal: {rating}% · {rating_label} "
-        f"(no es probabilidad de acierto)\n"
+        f"{status}"
         f"{evidence}\n"
         f"{previous_context}\n"
-        f"{state} Estimación experimental; no garantiza el próximo movimiento."
+        "Proyección experimental; puede fallar o cambiar de dirección."
     )
     if notify(message, db=db, broadcast=True):
         db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
@@ -1598,23 +1598,23 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
 
 
 def kalshi_probability_reversal(db, ticker, opened_at, now):
-    """Warn when either side starts gaining probability, before 70% confirmation."""
+    """Project a likely reversal toward 80% before the move is already confirmed."""
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
         ORDER BY observed_at""",
-        (ticker, max(opened_at, now-45), now)).fetchall()
+        (ticker, max(opened_at, now-60), now)).fetchall()
     points = [(float(t), dec(mid)) for t, mid in rows]
     points = [(t, mid) for t, mid in points if mid is not None]
-    if len(points) < 3 or now-points[-1][0] > 10:
+    if len(points) < 2 or now-points[-1][0] > 10:
         return None
     current_time, current_mid = points[-1]
     prior_candidates = [(t, mid) for t, mid in points
-                        if 5 <= now-t <= 40]
+                        if 10 <= now-t <= 45]
     if not prior_candidates:
         return None
     prior_time, prior_mid = min(prior_candidates, key=lambda p: abs((now-p[0])-20))
     recent = [(t, mid) for t, mid in points if t >= now-30]
-    if len(recent) < 3 or recent[-1][0]-recent[0][0] < 5:
+    if len(recent) < 2 or recent[-1][0]-recent[0][0] < 5:
         return None
 
     for direction in ("UP", "DOWN"):
@@ -1623,50 +1623,56 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
         current_probability = probability(current_mid)
         changes = [probability(b[1])-probability(a[1])
                    for a, b in zip(recent[-3:], recent[-2:])]
-        if not all(change > 0 for change in changes):
+        if not changes or changes[-1] <= 0 or any(change <= 0 for change in changes):
             continue
-        if current_probability-prior_probability < Decimal("0.05"):
-            continue
-        # The predictive notice is for the move toward 50–70%; sustained 70%
-        # is handled separately as a confirmation.
         if current_probability >= Decimal("0.70"):
             continue
+        change = current_probability-prior_probability
+        elapsed_quotes = current_time-prior_time
+        if change < Decimal("0.05") or elapsed_quotes <= 0:
+            continue
+        rate_per_second = change/Decimal(str(elapsed_quotes))
+        eta_to_80 = (Decimal("0.80")-current_probability)/rate_per_second
+        if eta_to_80 <= 0 or eta_to_80 > Decimal("180"):
+            continue
+
         elapsed = max(0, int(current_time-opened_at))
         moment = f"{elapsed//60:02d}:{elapsed%60:02d}"
         base = "DOWN" if direction == "UP" else "UP"
-        change_pp = (current_probability-prior_probability)*100
+        eta = max(1, int(eta_to_80))
         return {
             "base": base, "direction": direction,
-            "quality_score": 100 if change_pp >= Decimal("10") and current_time-prior_time <= 20 else 50,
             "evidence": (
-                f"Posible giro {direction}: la probabilidad de {direction} "
-                f"subió de {prior_probability:.0%} a {current_probability:.0%} "
-                f"(+{change_pp:.0f} puntos en {current_time-prior_time:.0f}s), "
-                f"con dos cotizaciones consecutivas al alza; "
-                f"minuto del contrato {moment}."
+                f"Estimación anticipada del giro: {direction} pasó de "
+                f"{prior_probability:.0%} a {current_probability:.0%}; "
+                f"si continúa el impulso, objetivo estimado {direction} 80% "
+                f"en unos {eta}s. Minuto del contrato {moment}."
             ),
         }
     return None
 
 def reversal_threshold_confirmed(db, ticker, direction, now):
-    """Confirm a predicted reversal after three recent quotes sustain 70% odds."""
+    """Confirm an observed reversal as it crosses 70%, without waiting for three quotes."""
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
-        ORDER BY observed_at DESC LIMIT 3""",
-        (ticker, now-15, now)).fetchall()
-    if len(rows) < 3 or now-float(rows[0][0]) > 10:
-        return False, "Aún no hay tres cotizaciones recientes para confirmar."
-    target = Decimal("0.70")
-    for _, raw_mid in rows:
-        mid = dec(raw_mid)
-        if mid is None:
-            return False, "Cotización Kalshi inválida."
-        probability = mid if direction == "UP" else Decimal("1")-mid
-        if probability < target:
-            return False, "La probabilidad todavía no se mantiene en 70%."
+        ORDER BY observed_at DESC LIMIT 2""",
+        (ticker, now-45, now)).fetchall()
+    if len(rows) < 2 or now-float(rows[0][0]) > 25:
+        return False, "Faltan cotizaciones recientes para observar el cruce."
+    current_mid = dec(rows[0][1])
+    previous_mid = dec(rows[1][1])
+    if current_mid is None or previous_mid is None:
+        return False, "Cotización Kalshi inválida."
+    current_probability = (current_mid if direction == "UP"
+                           else Decimal("1")-current_mid)
+    previous_probability = (previous_mid if direction == "UP"
+                            else Decimal("1")-previous_mid)
+    if current_probability < Decimal("0.70") or current_probability <= previous_probability:
+        return False, f"{direction} todavía no cruza 70% con impulso al alza."
     return True, (
-        f"Kalshi sostuvo {direction} ≥70% en tres cotizaciones recientes; "
-        "giro confirmado después del aviso anticipado.")
+        f"Kalshi observó el giro hacia {direction}: cruzó 70% y subió "
+        f"de {previous_probability:.0%} a {current_probability:.0%} "
+        "en las dos últimas cotizaciones.")
 
 
 def monitor_kalshi_reversal(db, market, now, opened_at):
@@ -1683,8 +1689,7 @@ def monitor_kalshi_reversal(db, market, now, opened_at):
     if predicted:
         send_reversal_event(
             db, ticker, "LIVE_15M", predicted["base"], predicted["direction"],
-            "predictive", predicted["evidence"], previous_context, now,
-            predicted["quality_score"])
+            "predictive", predicted["evidence"], previous_context, now)
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
         (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
          phase TEXT NOT NULL, sent_at REAL NOT NULL,
