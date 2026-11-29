@@ -1633,7 +1633,8 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
             continue
         rate_per_second = change/Decimal(str(elapsed_quotes))
         eta_to_80 = (Decimal("0.80")-current_probability)/rate_per_second
-        if eta_to_80 <= 0 or eta_to_80 > Decimal("180"):
+        remaining_contract = Decimal("900")-Decimal(str(max(0, now-opened_at)))
+        if eta_to_80 <= 0 or eta_to_80 > remaining_contract:
             continue
 
         elapsed = max(0, int(current_time-opened_at))
