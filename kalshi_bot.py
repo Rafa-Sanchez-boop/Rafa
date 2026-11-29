@@ -1550,55 +1550,96 @@ def previous_contract_path_context(db, opened_at):
     )
 
 
+def probability_for_side(yes_mid, direction):
+    """Map a Kalshi YES midpoint to the contract's UP/DOWN side probability."""
+    return yes_mid if direction == "UP" else Decimal("1") - yes_mid
+
+
+def large_swing_historical_stats(db, direction, now):
+    """Score similar sharp probability moves against prior official BTC closes."""
+    bucket = int(now // 300)
+    cache = getattr(large_swing_historical_stats, "_cache", {})
+    key = (direction, bucket)
+    if key in cache:
+        return cache[key]
+    rows = db.execute("""SELECT ticker,direction,close_time FROM kalshi_15m_outcomes
+        WHERE close_time>=? AND close_time<? AND direction IN ('UP','DOWN')
+        ORDER BY close_time DESC LIMIT 100""",
+        (now-48*60*60, now-900)).fetchall()
+    total = hits = 0
+    for ticker, actual_direction, close_at in rows:
+        opened_at = float(close_at)-900
+        samples = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
+            WHERE ticker=? AND observed_at>=? AND observed_at<=?
+            ORDER BY observed_at""",
+            (ticker, opened_at, float(close_at))).fetchall()
+        points = [(float(t), dec(value)) for t, value in samples]
+        points = [(t, mid) for t, mid in points if mid is not None]
+        if len(points) < 8 or points[0][0] > opened_at+20 or points[-1][0] < float(close_at)-30:
+            continue
+        matched_pattern = False
+        for index in range(1, len(points)):
+            right_time, right_mid = points[index]
+            left_candidates = [(t, mid) for t, mid in points[:index]
+                               if 10 <= right_time-t <= 35]
+            if not left_candidates:
+                continue
+            left_time, left_mid = min(
+                left_candidates, key=lambda item: abs((right_time-item[0])-20))
+            elapsed = right_time-left_time
+            for side in ("UP", "DOWN"):
+                start_probability = probability_for_side(left_mid, side)
+                current_probability = probability_for_side(right_mid, side)
+                move = current_probability-start_probability
+                if move < Decimal("0.15") or current_probability >= Decimal("0.80"):
+                    continue
+                projected = min(
+                    Decimal("0.99"),
+                    current_probability + move/Decimal(str(elapsed))*Decimal("30"))
+                if projected >= Decimal("0.80") and projected-start_probability >= Decimal("0.40"):
+                    if side == direction:
+                        matched_pattern = True
+                    break
+            if matched_pattern:
+                break
+        if matched_pattern:
+            total += 1
+            hits += int(actual_direction == direction)
+    stats = {"hits": hits, "total": total}
+    cache[key] = stats
+    large_swing_historical_stats._cache = cache
+    return stats
+
+
 def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
                         event, evidence, previous_context, now):
-    """Send and persist separate early-estimate and observed-reversal alerts."""
+    """Send one evidence-backed large-swing entry alert per contract and side."""
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
         (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
          phase TEXT NOT NULL, sent_at REAL NOT NULL,
          PRIMARY KEY(ticker,event,direction))""")
-    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alerts
-        (ticker TEXT PRIMARY KEY, phase TEXT NOT NULL, direction TEXT NOT NULL,
-         sent_at REAL NOT NULL)""")
-    # Carry forward any confirmation already recorded by the earlier monitor version.
-    db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
-        (ticker,event,direction,phase,sent_at)
-        SELECT ticker,'confirmed',direction,phase,sent_at
-        FROM kalshi_reversal_alerts""")
     if db.execute("""SELECT 1 FROM kalshi_reversal_alert_events
         WHERE ticker=? AND event=? AND direction=?""",
         (ticker, event, reversal_direction)).fetchone():
         return
-    label = direction_label(reversal_direction)
-    headline = ("🔮 BTC — POSIBLE GIRO ANTICIPADO"
-                if event in ("possible", "predictive")
-                else "🔄 BTC — GIRO CONFIRMADO")
-    status = (
-        "🎯 Estado: GIRO CONFIRMADO · 100% OBSERVADO "
-        "(estado del giro detectado, no probabilidad de cierre).\n"
-        if event == "confirmed" else
-        "🎯 Estado: PROYECCIÓN ANTICIPADA (estimación, aún sin confirmar).\n"
-    )
     message = (
-        f"{headline} · AVISO SEPARADO\n"
-        f"🧾 Contrato actual: {ticker}\n"
-        f"Sesgo de referencia: {direction_label(base_direction)}\n"
-        f"Giro hacia: {label}\n"
-        f"{status}"
+        f"⚡ BTC — POSIBLE ENTRADA {direction_label(reversal_direction)}\n"
+        f"🧾 Contrato: {ticker}\n"
+        f"Cambio brusco detectado desde {direction_label(base_direction)}\n"
         f"{evidence}\n"
         f"{previous_context}\n"
-        "Proyección experimental; puede fallar o cambiar de dirección."
+        "Aviso anticipado basado en cotizaciones e historial; puede fallar."
     )
     if notify(message, db=db, broadcast=True):
         db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
             (ticker,event,direction,phase,sent_at) VALUES (?,?,?,?,?)""",
             (ticker, event, reversal_direction, phase, now))
-        log.info("Standalone Kalshi reversal %s sent: %s -> %s at %s",
-                 event, ticker, reversal_direction, evidence)
+        log.info("Standalone large-swing entry %s sent: %s -> %s at %s",
+                 ticker, base_direction, reversal_direction, evidence)
 
 
-def kalshi_probability_reversal(db, ticker, opened_at, now):
-    """Project a likely reversal toward 80% before the move is already confirmed."""
+def kalshi_large_entry_signal(db, ticker, opened_at, now):
+    """Find only a sharp, historically supported move with room to continue."""
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
         ORDER BY observed_at""",
@@ -1612,127 +1653,78 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
                         if 10 <= now-t <= 45]
     if not prior_candidates:
         return None
-    prior_time, prior_mid = min(prior_candidates, key=lambda p: abs((now-p[0])-20))
-    recent = [(t, mid) for t, mid in points if t >= now-30]
-    if len(recent) < 2 or recent[-1][0]-recent[0][0] < 5:
+    prior_time, prior_mid = min(
+        prior_candidates, key=lambda item: abs((now-item[0])-20))
+    elapsed = current_time-prior_time
+    if elapsed < 10:
+        return None
+    recent = [(t, mid) for t, mid in points if t >= prior_time]
+    if len(recent) < 2:
         return None
 
     for direction in ("UP", "DOWN"):
-        probability = lambda mid: mid if direction == "UP" else Decimal("1")-mid
-        prior_probability = probability(prior_mid)
-        current_probability = probability(current_mid)
-        changes = [probability(b[1])-probability(a[1])
-                   for a, b in zip(recent[-3:], recent[-2:])]
-        if not changes or changes[-1] <= 0 or any(change <= 0 for change in changes):
+        prior_probability = probability_for_side(prior_mid, direction)
+        current_probability = probability_for_side(current_mid, direction)
+        changes = [
+            probability_for_side(b[1], direction)-probability_for_side(a[1], direction)
+            for a, b in zip(recent, recent[1:])
+        ]
+        if not changes or any(change <= 0 for change in changes):
             continue
-        if current_probability >= Decimal("0.70"):
+        move = current_probability-prior_probability
+        if move < Decimal("0.15") or current_probability >= Decimal("0.80"):
             continue
-        change = current_probability-prior_probability
-        elapsed_quotes = current_time-prior_time
-        if change < Decimal("0.05") or elapsed_quotes <= 0:
-            continue
-        rate_per_second = change/Decimal(str(elapsed_quotes))
-        eta_to_80 = (Decimal("0.80")-current_probability)/rate_per_second
-        remaining_contract = Decimal("900")-Decimal(str(max(0, now-opened_at)))
-        if eta_to_80 <= 0 or eta_to_80 > remaining_contract:
+        rate_per_second = move/Decimal(str(elapsed))
+        projected = min(
+            Decimal("0.99"),
+            current_probability + rate_per_second*Decimal("30"))
+        projected_swing = projected-prior_probability
+        remaining = Decimal("900")-Decimal(str(max(0, now-opened_at)))
+        if (projected < Decimal("0.80") or projected_swing < Decimal("0.40")
+                or remaining <= Decimal("30")):
             continue
 
-        elapsed = max(0, int(current_time-opened_at))
-        moment = f"{elapsed//60:02d}:{elapsed%60:02d}"
+        historical = large_swing_historical_stats(db, direction, now)
+        if historical["total"] < 5:
+            continue
+        historical_rate = Decimal(historical["hits"])/Decimal(historical["total"])
+        if historical_rate < Decimal("0.60"):
+            continue
+
+        elapsed_in_contract = max(0, int(current_time-opened_at))
+        moment = f"{elapsed_in_contract//60:02d}:{elapsed_in_contract%60:02d}"
         base = "DOWN" if direction == "UP" else "UP"
-        eta = max(1, int(eta_to_80))
         return {
-            "base": base, "direction": direction,
+            "base": base,
+            "direction": direction,
             "evidence": (
-                f"Estimación anticipada del giro: {direction} pasó de "
-                f"{prior_probability:.0%} a {current_probability:.0%}; "
-                f"si continúa el impulso, objetivo estimado {direction} 80% "
-                f"en unos {eta}s. Minuto del contrato {moment}."
+                f"Kalshi {direction}: {prior_probability:.0%}→{current_probability:.0%} "
+                f"en {elapsed:.0f}s; proyección a 30s: {projected:.0%} "
+                f"(cambio grande estimado de {projected_swing:.0%}). "
+                f"Patrones parecidos: {historical['hits']}/{historical['total']} "
+                f"cierres a favor ({historical_rate:.0%}); minuto {moment}."
             ),
         }
     return None
 
-def reversal_threshold_confirmed(db, ticker, direction, now):
-    """Confirm an observed reversal as it crosses 70%, without waiting for three quotes."""
-    rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
-        WHERE ticker=? AND observed_at>=? AND observed_at<=?
-        ORDER BY observed_at DESC LIMIT 2""",
-        (ticker, now-45, now)).fetchall()
-    if len(rows) < 2 or now-float(rows[0][0]) > 25:
-        return False, "Faltan cotizaciones recientes para observar el cruce."
-    current_mid = dec(rows[0][1])
-    previous_mid = dec(rows[1][1])
-    if current_mid is None or previous_mid is None:
-        return False, "Cotización Kalshi inválida."
-    current_probability = (current_mid if direction == "UP"
-                           else Decimal("1")-current_mid)
-    previous_probability = (previous_mid if direction == "UP"
-                            else Decimal("1")-previous_mid)
-    if current_probability < Decimal("0.70") or current_probability <= previous_probability:
-        return False, f"{direction} todavía no cruza 70% con impulso al alza."
-    return True, (
-        f"Kalshi observó el giro hacia {direction}: cruzó 70% y subió "
-        f"de {previous_probability:.0%} a {current_probability:.0%} "
-        "en las dos últimas cotizaciones.")
-
 
 def monitor_kalshi_reversal(db, market, now, opened_at):
-    """Use the previous full contract and predict an active-contract reversal early."""
+    """Send only large, historically supported early BTC entry signals."""
     ticker = market.get("ticker", "")
     if not ticker or opened_at is None:
         return
     previous_context = previous_contract_path_context(db, opened_at)
     if not previous_context:
         previous_context = (
-            "Contexto previo incompleto: el aviso usa la tendencia en vivo de Kalshi."
+            "Contrato anterior: recorrido completo o cierre oficial todavía no disponible."
         )
-    predicted = kalshi_probability_reversal(db, ticker, opened_at, now)
-    if predicted:
-        send_reversal_event(
-            db, ticker, "LIVE_15M", predicted["base"], predicted["direction"],
-            "predictive", predicted["evidence"], previous_context, now)
-    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
-        (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
-         phase TEXT NOT NULL, sent_at REAL NOT NULL,
-         PRIMARY KEY(ticker,event,direction))""")
-    pending = db.execute("""SELECT direction,phase,sent_at
-        FROM kalshi_reversal_alert_events
-        WHERE ticker=? AND event='predictive' AND sent_at>=?
-        ORDER BY sent_at DESC""", (ticker, now-120)).fetchall()
-    for direction, phase, sent_at in pending:
-        confirmed, evidence = reversal_threshold_confirmed(
-            db, ticker, direction, now)
-        if not confirmed:
-            continue
-        base = "DOWN" if direction == "UP" else "UP"
-        send_reversal_event(
-            db, ticker, phase, base, direction, "confirmed",
-            evidence + f" Aviso anticipado enviado {now-sent_at:.0f}s antes.",
-            previous_context, now)
+    signal = kalshi_large_entry_signal(db, ticker, opened_at, now)
+    if not signal:
+        return
+    send_reversal_event(
+        db, ticker, "LIVE_15M", signal["base"], signal["direction"],
+        "entry_possible", signal["evidence"], previous_context, now)
 
-    # If an abrupt jump crossed the threshold before a predictive alert could
-    # be sent, still notify once the opposite side is sustained in three quotes.
-    for direction in ("UP", "DOWN"):
-        confirmed, evidence = reversal_threshold_confirmed(db, ticker, direction, now)
-        if not confirmed:
-            continue
-        base = "DOWN" if direction == "UP" else "UP"
-        prior_rows = db.execute("""SELECT yes_mid FROM kalshi_only_samples
-            WHERE ticker=? AND observed_at>=? AND observed_at<=?
-            ORDER BY observed_at DESC LIMIT 8""",
-            (ticker, now-45, now-15)).fetchall()
-        prior_probabilities = []
-        for (raw_mid,) in prior_rows:
-            prior_mid = dec(raw_mid)
-            if prior_mid is not None:
-                prior_probabilities.append(
-                    prior_mid if base == "UP" else Decimal("1")-prior_mid)
-        if not prior_probabilities or max(prior_probabilities) >= Decimal("0.70"):
-            continue
-        send_reversal_event(
-            db, ticker, "LIVE_15M", base, direction, "confirmed",
-            evidence + " El giro ya estaba sostenido cuando se detectó; la transición fue rápida.",
-            previous_context, now)
 
 
 def forecast_display(ticker, phase_label, direction, confidence, start, target, projected,
