@@ -2236,6 +2236,31 @@ def ensure_combo_learning_tables(db):
          new_weights_json TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_learning_clock
         (name TEXT PRIMARY KEY, checked_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_leg_outcomes
+        (combo_key TEXT NOT NULL, asset TEXT NOT NULL, ticker TEXT NOT NULL,
+         combo_version TEXT NOT NULL, issued_at REAL NOT NULL,
+         predicted_direction TEXT NOT NULL, actual_direction TEXT NOT NULL,
+         is_correct INTEGER NOT NULL, pattern_key TEXT NOT NULL,
+         components_json TEXT NOT NULL, weights_json TEXT NOT NULL,
+         score REAL, recorded_at REAL NOT NULL, PRIMARY KEY(combo_key,asset))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_combo_leg_outcomes_pattern
+        ON kalshi_combo_leg_outcomes(asset,combo_version,pattern_key)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_failure_cases
+        (combo_key TEXT NOT NULL, asset TEXT NOT NULL, ticker TEXT NOT NULL,
+         combo_version TEXT NOT NULL, issued_at REAL NOT NULL,
+         predicted_direction TEXT NOT NULL, actual_direction TEXT NOT NULL,
+         pattern_key TEXT NOT NULL, components_json TEXT NOT NULL,
+         weights_json TEXT NOT NULL, score REAL, recorded_at REAL NOT NULL,
+         PRIMARY KEY(combo_key,asset))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_combo_failure_pattern
+        ON kalshi_combo_failure_cases(asset,combo_version,pattern_key)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_pattern_reviews
+        (asset TEXT NOT NULL, combo_version TEXT NOT NULL, pattern_key TEXT NOT NULL,
+         failure_stage INTEGER NOT NULL, reviewed_at REAL NOT NULL,
+         sample_count INTEGER NOT NULL, failures INTEGER NOT NULL,
+         pattern_accuracy REAL NOT NULL, baseline_accuracy REAL NOT NULL,
+         decision TEXT NOT NULL,
+         PRIMARY KEY(asset,combo_version,pattern_key,failure_stage))""")
     defaults = json.dumps(COMBO_DEFAULT_WEIGHTS, separators=(",", ":"), sort_keys=True)
     for asset in ("BTC", "ETH"):
         db.execute("""INSERT OR IGNORE INTO kalshi_combo_learning_state
@@ -2271,6 +2296,87 @@ def record_combo_leg_features(db, combo_key, leg, now):
          json.dumps(components, separators=(",", ":"), sort_keys=True),
          json.dumps(weights, separators=(",", ":"), sort_keys=True),
          float(leg["combo_score"]), leg["direction"]))
+
+
+def _combo_pattern_signature(asset, predicted, components):
+    """Group comparable failures without using the official outcome as a feature."""
+    level = float(components.get("level") or 0.0)
+    momentum = float(components.get("market") or 0.0)
+    spot = float(components.get("spot") or 0.0)
+    market_side = "UP" if level >= 0 else "DOWN"
+    market_strength = "FAVORITE" if abs(level) >= 0.80 else "MIXED"
+    yes_trend = "UP" if momentum >= 0.12 else "DOWN" if momentum <= -0.12 else "FLAT"
+    spot_trend = "UP" if spot >= 0.12 else "DOWN" if spot <= -0.12 else "FLAT"
+    return (f"{asset}|pred={predicted}|kalshi={market_side}:{market_strength}"
+            f"|yes_trend={yes_trend}|spot={spot_trend}")
+
+
+def record_combo_leg_outcome(db, combo_key, asset, ticker, predicted, actual, now):
+    """Persist every settled leg and isolate misses for automatic pattern review."""
+    forecast = db.execute("""SELECT combo_version,issued_at FROM kalshi_combo_forecasts
+        WHERE combo_key=?""", (combo_key,)).fetchone()
+    feature = db.execute("""SELECT components_json,weights_json,score
+        FROM kalshi_combo_leg_features WHERE combo_key=? AND asset=?""",
+        (combo_key, asset)).fetchone()
+    version = forecast[0] if forecast else "legacy"
+    issued_at = float(forecast[1]) if forecast else float(now)
+    try:
+        components = json.loads(feature[0]) if feature and feature[0] else {}
+    except (TypeError, ValueError):
+        components = {}
+    try:
+        weights = json.loads(feature[1]) if feature and feature[1] else {}
+    except (TypeError, ValueError):
+        weights = {}
+    score = float(feature[2]) if feature and feature[2] is not None else None
+    correct = int(predicted == actual)
+    pattern = _combo_pattern_signature(asset, predicted, components)
+    components_json = json.dumps(components, separators=(",", ":"), sort_keys=True)
+    weights_json = json.dumps(weights, separators=(",", ":"), sort_keys=True)
+    db.execute("""INSERT OR IGNORE INTO kalshi_combo_leg_outcomes
+        (combo_key,asset,ticker,combo_version,issued_at,predicted_direction,
+         actual_direction,is_correct,pattern_key,components_json,weights_json,score,recorded_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (combo_key,asset,ticker,version,issued_at,predicted,actual,correct,
+         pattern,components_json,weights_json,score,now))
+    if correct:
+        return
+
+    db.execute("""INSERT OR IGNORE INTO kalshi_combo_failure_cases
+        (combo_key,asset,ticker,combo_version,issued_at,predicted_direction,
+         actual_direction,pattern_key,components_json,weights_json,score,recorded_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (combo_key,asset,ticker,version,issued_at,predicted,actual,pattern,
+         components_json,weights_json,score,now))
+    pattern_count, pattern_hits, pattern_failures = db.execute("""SELECT
+            COUNT(*),COALESCE(SUM(is_correct),0),COALESCE(SUM(1-is_correct),0)
+        FROM kalshi_combo_leg_outcomes
+        WHERE asset=? AND combo_version=? AND pattern_key=?""",
+        (asset,version,pattern)).fetchone()
+    overall_count, overall_hits = db.execute("""SELECT
+            COUNT(*),COALESCE(SUM(is_correct),0)
+        FROM kalshi_combo_leg_outcomes
+        WHERE asset=? AND combo_version=?""", (asset,version)).fetchone()
+    stage = (int(pattern_failures)//3)*3
+    if stage < 3:
+        return
+    pattern_accuracy = pattern_hits/pattern_count if pattern_count else 0.0
+    baseline_accuracy = overall_hits/overall_count if overall_count else 0.0
+    decision = ("OBSERVE: collect more comparable outcomes"
+                if pattern_count < 5 or pattern_accuracy >= baseline_accuracy
+                else "SHADOW_REVIEW: compare bounded weights on chronological holdout")
+    inserted = db.execute("""INSERT OR IGNORE INTO kalshi_combo_pattern_reviews
+        (asset,combo_version,pattern_key,failure_stage,reviewed_at,sample_count,
+         failures,pattern_accuracy,baseline_accuracy,decision)
+        VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (asset,version,pattern,stage,now,pattern_count,pattern_failures,
+         pattern_accuracy,baseline_accuracy,decision)).rowcount
+    if inserted:
+        log.warning(
+            "Combo failure pattern review %s %s stage=%d failures=%d/%d "
+            "accuracy=%.1f%% vs baseline=%.1f%%; %s",
+            asset, pattern, stage, pattern_failures, pattern_count,
+            pattern_accuracy*100, baseline_accuracy*100, decision)
 
 
 def _combo_probability(components, weights):
@@ -2480,6 +2586,8 @@ def evaluate_combo_reviews(db, now):
             log.info("Shadow combo evaluated without alert: %s; joint_success=%s",
                      combo_key, combo_ok)
             continue
+        record_combo_leg_outcome(db, combo_key, "BTC", btc_ticker, btc_pred, btc_actual, now)
+        record_combo_leg_outcome(db, combo_key, "ETH", eth_ticker, eth_pred, eth_actual, now)
         evaluated = db.execute("""SELECT c.btc_direction,c.eth_direction,b.result,e.result
             FROM kalshi_combo_forecasts c
             JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
