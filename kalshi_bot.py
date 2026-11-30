@@ -1647,13 +1647,13 @@ def kalshi_probability_reversal(db, ticker, opened_at, now):
 
 
 def reversal_threshold_confirmed(db, ticker, direction, now):
-    """Confirm a predicted reversal after three recent quotes sustain 70% odds."""
+    """Confirm a predicted reversal after two recent quotes sustain 70% odds."""
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
-        ORDER BY observed_at DESC LIMIT 3""",
+        ORDER BY observed_at DESC LIMIT 2""",
         (ticker, now-15, now)).fetchall()
-    if len(rows) < 3 or now-float(rows[0][0]) > 10:
-        return False, "Aún no hay tres cotizaciones recientes para confirmar."
+    if len(rows) < 2 or now-float(rows[0][0]) > 10:
+        return False, "Aún no hay dos cotizaciones recientes para confirmar."
     target = Decimal("0.70")
     for _, raw_mid in rows:
         mid = dec(raw_mid)
@@ -1663,7 +1663,7 @@ def reversal_threshold_confirmed(db, ticker, direction, now):
         if probability < target:
             return False, "La probabilidad todavía no se mantiene en 70%."
     return True, (
-        f"Kalshi sostuvo {direction} ≥70% en tres cotizaciones recientes; "
+        f"Kalshi sostuvo {direction} ≥70% en dos cotizaciones recientes; "
         "giro confirmado después del aviso anticipado.")
 
 
