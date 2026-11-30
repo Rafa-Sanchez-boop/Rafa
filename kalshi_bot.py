@@ -1585,6 +1585,28 @@ def kalshi_probability_target_signal(db, ticker, opened_at, now, close_at):
     }
 
 
+def ensure_kalshi_reversal_alert_events(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
+        (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
+         phase TEXT NOT NULL, sent_at REAL NOT NULL, close_at REAL,
+         target_reached INTEGER, evaluated_at REAL,
+         PRIMARY KEY(ticker,event,direction))""")
+    columns = {row[1] for row in db.execute(
+        "PRAGMA table_info(kalshi_reversal_alert_events)")}
+    for column, declaration in (("close_at", "REAL"),
+                                ("target_reached", "INTEGER"),
+                                ("evaluated_at", "REAL")):
+        if column not in columns:
+            db.execute(
+                f"ALTER TABLE kalshi_reversal_alert_events ADD COLUMN {column} {declaration}")
+
+
+def kalshi_target_accuracy(db):
+    total, wins = db.execute("""SELECT COUNT(*),COALESCE(SUM(target_reached),0)
+        FROM kalshi_reversal_alert_events WHERE target_reached IS NOT NULL""").fetchone()
+    return wins, total-wins, total
+
+
 def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
     """Send one early target notice per direction when Kalshi trends toward 70%."""
     ticker = market.get("ticker", "")
@@ -1596,10 +1618,7 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
         return
 
     direction = signal["direction"]
-    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_events
-        (ticker TEXT NOT NULL, event TEXT NOT NULL, direction TEXT NOT NULL,
-         phase TEXT NOT NULL, sent_at REAL NOT NULL,
-         PRIMARY KEY(ticker,event,direction))""")
+    ensure_kalshi_reversal_alert_events(db)
     event = "target_70"
     if db.execute("""SELECT 1 FROM kalshi_reversal_alert_events
         WHERE ticker=? AND event=? AND direction=?""",
@@ -1611,18 +1630,27 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
     current_side = signal["current_probability"]
     eta = signal["seconds_to_target"]
     eta_label = f"{eta//60:02d}:{eta%60:02d}"
+    wins, losses, total = kalshi_target_accuracy(db)
+    accuracy_line = (
+        f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} "
+        f"({wins/total:.0%} de señales que llegaron al 70%)."
+        if total else
+        "📊 Acumulado: 0 acertados · 0 fallados de 0 (sin señales evaluadas)."
+    )
     message = (
         f"🔔 BTC 15M · POSIBLE MOVIMIENTO HACIA 70% {direction}\n"
         f"🧾 Contrato: {ticker}\n"
         f"📊 Kalshi ahora: UP {current_yes:.0%} · DOWN {current_down:.0%}\n"
         f"🎯 {direction}: {current_side:.0%} → posible 70%\n"
         f"⏱ Tiempo estimado por la tendencia: {eta_label}\n"
+        f"{accuracy_line}\n"
         "Aviso anticipado; la proyección puede cambiar."
     )
     if notify(message, db=db, broadcast=True):
         db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
-            (ticker,event,direction,phase,sent_at) VALUES (?,?,?,?,?)""",
-            (ticker, event, direction, "LIVE_15M", now))
+            (ticker,event,direction,phase,sent_at,close_at)
+            VALUES (?,?,?,?,?,?)""",
+            (ticker, event, direction, "LIVE_15M", now, close_at))
         log.info("Kalshi probability target alert sent: %s %s toward 70%%",
                  ticker, direction)
 
@@ -2705,11 +2733,13 @@ def evaluate_combo_reviews(db, now):
 def check_results(db, now):
     # Include shadow combo candidates so they can be calibrated against official settlements.
     ensure_combo_forecast_table(db)
+    ensure_kalshi_reversal_alert_events(db)
     # Use Kalshi's official result field, never Kraken, for completed markets.
     rows = db.execute("""SELECT ticker FROM (
             SELECT ticker FROM kalshi_only_alerts
             UNION SELECT btc_ticker AS ticker FROM kalshi_combo_forecasts
             UNION SELECT eth_ticker AS ticker FROM kalshi_combo_forecasts
+            UNION SELECT ticker FROM kalshi_reversal_alert_events
         ) WHERE ticker NOT IN (SELECT ticker FROM kalshi_only_results)""").fetchall()
     for (ticker,) in rows[-30:]:
         payload = get_json("/markets/" + ticker)
@@ -2719,6 +2749,35 @@ def check_results(db, now):
             continue
         db.execute("INSERT OR IGNORE INTO kalshi_only_results VALUES (?,?,?)",
                    (ticker, result, now))
+        market_close_at = ts(market.get("close_time"))
+        target_events = db.execute("""SELECT direction,sent_at,close_at
+            FROM kalshi_reversal_alert_events
+            WHERE ticker=? AND target_reached IS NULL""", (ticker,)).fetchall()
+        for target_direction, sent_at, event_close_at in target_events:
+            close_at = event_close_at or market_close_at
+            if close_at is None:
+                continue
+            threshold = ">= 0.70" if target_direction == "UP" else "<= 0.30"
+            reached = db.execute(
+                f"""SELECT 1 FROM kalshi_only_samples
+                    WHERE ticker=? AND observed_at>=? AND observed_at<=?
+                      AND CAST(yes_mid AS REAL) {threshold} LIMIT 1""",
+                (ticker, sent_at, close_at)).fetchone() is not None
+            db.execute("""UPDATE kalshi_reversal_alert_events
+                SET target_reached=?,evaluated_at=?
+                WHERE ticker=? AND event='target_70' AND direction=?
+                  AND target_reached IS NULL""",
+                (int(reached), now, ticker, target_direction))
+            wins, losses, total = kalshi_target_accuracy(db)
+            accuracy = wins/total if total else 0.0
+            notify(
+                f"🏁 RESULTADO · ALERTA BTC HACIA 70%\n"
+                f"🧾 Contrato: {ticker}\n"
+                f"🔮 Dirección señalada: {target_direction}\n"
+                f"🏁 {'✅ Llegó al 70% antes del cierre' if reached else '❌ No llegó al 70% antes del cierre'}\n"
+                f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} "
+                f"({accuracy:.0%} de señales que llegaron al 70%).",
+                db=db, broadcast=True)
         predictions = db.execute("""SELECT phase, direction FROM kalshi_only_alerts
             WHERE ticker=?""", (ticker,)).fetchall()
         for phase, direction in predictions:
