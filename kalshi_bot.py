@@ -1599,11 +1599,14 @@ def ensure_kalshi_reversal_alert_events(db):
         if column not in columns:
             db.execute(
                 f"ALTER TABLE kalshi_reversal_alert_events ADD COLUMN {column} {declaration}")
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_alert_state
+        (ticker TEXT PRIMARY KEY, last_direction TEXT NOT NULL, sent_at REAL NOT NULL)""")
 
 
 def kalshi_target_accuracy(db):
     total, wins = db.execute("""SELECT COUNT(*),COALESCE(SUM(target_reached),0)
-        FROM kalshi_reversal_alert_events WHERE target_reached IS NOT NULL""").fetchone()
+        FROM kalshi_reversal_alert_events
+        WHERE event LIKE 'target_70%' AND target_reached IS NOT NULL""").fetchone()
     return wins, total-wins, total
 
 
@@ -1619,11 +1622,23 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
 
     direction = signal["direction"]
     ensure_kalshi_reversal_alert_events(db)
-    event = "target_70"
-    if db.execute("""SELECT 1 FROM kalshi_reversal_alert_events
-        WHERE ticker=? AND event=? AND direction=?""",
-        (ticker, event, direction)).fetchone():
+    state = db.execute("""SELECT last_direction FROM kalshi_reversal_alert_state
+        WHERE ticker=?""", (ticker,)).fetchone()
+    if state is None:
+        previous = db.execute("""SELECT direction FROM kalshi_reversal_alert_events
+            WHERE ticker=? AND event LIKE 'target_70%'
+            ORDER BY sent_at DESC LIMIT 1""", (ticker,)).fetchone()
+        if previous:
+            db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_state
+                (ticker,last_direction,sent_at) VALUES (?,?,?)""",
+                (ticker, previous[0], now))
+            state = (previous[0],)
+    last_direction = state[0] if state else None
+    # Suppress repeats only while the same direction remains active. A later
+    # opposite-side signal re-arms the original direction for another alert.
+    if last_direction == direction:
         return
+    is_reversal = last_direction is not None
 
     current_yes = signal["current_yes"]
     current_down = Decimal("1")-current_yes
@@ -1637,9 +1652,15 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
         if total else
         "📊 Acumulado: 0 acertados · 0 fallados de 0 (sin señales evaluadas)."
     )
+    alert_title = "POSIBLE GIRO HACIA 70%" if is_reversal else "POSIBLE MOVIMIENTO HACIA 70%"
+    reversal_line = (
+        f"🔄 Cambio detectado: {last_direction} → {direction}.\n"
+        if is_reversal else ""
+    )
     message = (
-        f"🔔 BTC 15M · POSIBLE MOVIMIENTO HACIA 70% {direction}\n"
+        f"🔔 BTC 15M · {alert_title} {direction}\n"
         f"🧾 Contrato: {ticker}\n"
+        f"{reversal_line}"
         f"📊 Kalshi ahora: UP {current_yes:.0%} · DOWN {current_down:.0%}\n"
         f"🎯 {direction}: {current_side:.0%} → posible 70%\n"
         f"⏱ Tiempo estimado por la tendencia: {eta_label}\n"
@@ -1647,10 +1668,19 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
         "Aviso anticipado; la proyección puede cambiar."
     )
     if notify(message, db=db, broadcast=True):
-        db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
+        event_count = db.execute("""SELECT COUNT(*) FROM kalshi_reversal_alert_events
+            WHERE ticker=? AND event LIKE 'target_70%'""", (ticker,)).fetchone()[0]
+        event = "target_70" if event_count == 0 else f"target_70_{event_count+1}"
+        db.execute("""INSERT INTO kalshi_reversal_alert_events
             (ticker,event,direction,phase,sent_at,close_at)
             VALUES (?,?,?,?,?,?)""",
             (ticker, event, direction, "LIVE_15M", now, close_at))
+        db.execute("""INSERT INTO kalshi_reversal_alert_state
+            (ticker,last_direction,sent_at) VALUES (?,?,?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                last_direction=excluded.last_direction,
+                sent_at=excluded.sent_at""",
+            (ticker, direction, now))
         log.info("Kalshi probability target alert sent: %s %s toward 70%%",
                  ticker, direction)
 
@@ -2750,10 +2780,11 @@ def check_results(db, now):
         db.execute("INSERT OR IGNORE INTO kalshi_only_results VALUES (?,?,?)",
                    (ticker, result, now))
         market_close_at = ts(market.get("close_time"))
-        target_events = db.execute("""SELECT direction,sent_at,close_at
+        target_events = db.execute("""SELECT direction,sent_at,close_at,event
             FROM kalshi_reversal_alert_events
-            WHERE ticker=? AND target_reached IS NULL""", (ticker,)).fetchall()
-        for target_direction, sent_at, event_close_at in target_events:
+            WHERE ticker=? AND event LIKE 'target_70%' AND target_reached IS NULL""",
+            (ticker,)).fetchall()
+        for target_direction, sent_at, event_close_at, event_key in target_events:
             close_at = event_close_at or market_close_at
             if close_at is None:
                 continue
@@ -2765,9 +2796,9 @@ def check_results(db, now):
                 (ticker, sent_at, close_at)).fetchone() is not None
             db.execute("""UPDATE kalshi_reversal_alert_events
                 SET target_reached=?,evaluated_at=?
-                WHERE ticker=? AND event='target_70' AND direction=?
+                WHERE ticker=? AND event=? AND direction=?
                   AND target_reached IS NULL""",
-                (int(reached), now, ticker, target_direction))
+                (int(reached), now, ticker, event_key, target_direction))
             wins, losses, total = kalshi_target_accuracy(db)
             accuracy = wins/total if total else 0.0
             notify(
