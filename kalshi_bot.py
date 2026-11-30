@@ -1591,12 +1591,12 @@ def large_swing_historical_stats(db, direction, now):
                 start_probability = probability_for_side(left_mid, side)
                 current_probability = probability_for_side(right_mid, side)
                 move = current_probability-start_probability
-                if move < Decimal("0.15") or current_probability >= Decimal("0.80"):
+                if move < Decimal("0.15"):
                     continue
                 projected = min(
-                    Decimal("0.99"),
+                    Decimal("1.00"),
                     current_probability + move/Decimal(str(elapsed))*Decimal("30"))
-                if projected >= Decimal("0.80") and projected-start_probability >= Decimal("0.40"):
+                if projected-start_probability >= Decimal("0.40"):
                     if side == direction:
                         matched_pattern = True
                     break
@@ -1683,15 +1683,15 @@ def kalshi_large_entry_signal(db, ticker, opened_at, now):
         if not changes or any(change <= 0 for change in changes):
             continue
         move = current_probability-prior_probability
-        if move < Decimal("0.15") or current_probability >= Decimal("0.80"):
+        if move < Decimal("0.15"):
             continue
         rate_per_second = move/Decimal(str(elapsed))
         projected = min(
-            Decimal("0.99"),
+            Decimal("1.00"),
             current_probability + rate_per_second*Decimal("30"))
         projected_swing = projected-prior_probability
         remaining = Decimal("900")-Decimal(str(max(0, now-opened_at)))
-        if (projected < Decimal("0.80") or projected_swing < Decimal("0.40")
+        if (projected_swing < Decimal("0.40")
                 or remaining <= Decimal("30")):
             continue
 
