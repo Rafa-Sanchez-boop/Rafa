@@ -55,7 +55,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
-    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project an 80% destination from live momentum before the opposite side reaches 70%; confirmation is sent as the side crosses 70% with the latest quote still rising, without waiting for three readings. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
+    "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project the likely opposite-side move from live momentum; possible or confirmed reversal status uses two consecutive Kalshi quotes. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
@@ -1484,7 +1484,7 @@ def historical_reversal_forecast(db, direction, now):
 
 def kalshi_reversal_status(db, ticker, direction, now, opened_at,
                            predict_opening=False):
-    """Detect a live Kalshi reversal or forecast its likely timing at opening."""
+    """Detect a live Kalshi reversal using two consecutive quotes."""
     if direction not in ("UP", "DOWN") or opened_at is None:
         return None, "Todavía no hay muestras suficientes para validar un giro."
     if predict_opening:
@@ -1493,33 +1493,26 @@ def kalshi_reversal_status(db, ticker, direction, now, opened_at,
             return forecast, evidence
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
-        ORDER BY observed_at DESC LIMIT 4""",
+        ORDER BY observed_at DESC LIMIT 2""",
         (ticker, opened_at, now)).fetchall()
     points = [(float(t), dec(mid)) for t, mid in reversed(rows)]
     points = [(t, mid) for t, mid in points if mid is not None]
-    if not points or now-points[-1][0] > 15:
-        return None, "Cotización Kalshi desactualizada; giro no confirmado."
+    if len(points) < 2 or now-points[-1][0] > 15:
+        return None, "Se necesitan dos cotizaciones Kalshi recientes para evaluar el giro."
     reversal = "DOWN" if direction == "UP" else "UP"
     sign = Decimal("-1") if direction == "UP" else Decimal("1")
     label = "🟢 UP" if reversal == "UP" else "🔴 DOWN"
-    if len(points) >= 4:
-        changes = [b[1]-a[1] for a, b in zip(points[-4:], points[-3:])]
-        net = points[-1][1]-points[-4][1]
-        if all(change*sign > 0 for change in changes) and abs(net) >= Decimal("0.020"):
-            minute = max(1, int((points[-4][0]-opened_at)//60)+1)
-            return reversal, (
-                f"Giro confirmado hacia {label} en el minuto {minute} "
-                f"(4 cotizaciones Kalshi; cambio YES {net:+.3f}).")
-    if len(points) >= 3:
-        recent = points[-3:]
-        changes = [b[1]-a[1] for a, b in zip(recent, recent[1:])]
-        net = recent[-1][1]-recent[0][1]
-        if all(change*sign > 0 for change in changes) and abs(net) >= Decimal("0.015"):
-            minute = max(1, int((recent[0][0]-opened_at)//60)+1)
-            return "PENDING_" + reversal, (
-                f"Posible giro hacia {label} desde el minuto {minute}; "
-                "en espera de una cotización más para confirmarlo.")
-    return None, "No hay un movimiento contrario confirmado en las cotizaciones Kalshi."
+    change = points[-1][1]-points[-2][1]
+    minute = max(1, int((points[-2][0]-opened_at)//60)+1)
+    if change*sign > 0 and abs(change) >= Decimal("0.020"):
+        return reversal, (
+            f"Giro confirmado hacia {label} en el minuto {minute} "
+            f"(2 cotizaciones Kalshi; cambio YES {change:+.3f}).")
+    if change*sign > 0 and abs(change) >= Decimal("0.015"):
+        return "PENDING_" + reversal, (
+            f"Posible giro hacia {label} en el minuto {minute}; "
+            f"señal temprana en 2 cotizaciones (cambio YES {change:+.3f}).")
+    return None, "Dos cotizaciones recientes no muestran todavía un movimiento contrario suficiente."
 
 
 def previous_contract_path_context(db, opened_at):
