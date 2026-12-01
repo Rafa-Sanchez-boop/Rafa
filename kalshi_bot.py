@@ -540,6 +540,45 @@ def subscriber_direction(direction):
     return "🔴 UP ⬆️" if direction == "UP" else "🟢 DOWN ⬇️"
 
 
+def subscriber_acceptance_line(db, combo=False):
+    """Return only the historical accepted counts subscribers asked to see."""
+    if combo:
+        counts = {"UP": 0, "DOWN": 0, "MIXTO": 0}
+        try:
+            rows = db.execute("""SELECT c.btc_direction,c.eth_direction,b.result,e.result
+                FROM kalshi_combo_forecasts c
+                JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+                JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+                WHERE c.alert_sent=1 AND b.result IN ('yes','no')
+                  AND e.result IN ('yes','no')""").fetchall()
+            for btc_pred, eth_pred, btc_result, eth_result in rows:
+                btc_actual = "UP" if btc_result == "yes" else "DOWN"
+                eth_actual = "UP" if eth_result == "yes" else "DOWN"
+                if btc_pred == btc_actual and eth_pred == eth_actual:
+                    label = btc_pred if btc_pred == eth_pred else "MIXTO"
+                    counts[label] += 1
+        except sqlite3.Error:
+            log.exception("Could not calculate subscriber combo acceptance counts")
+        return f"Aciertos: UP {counts['UP']} · DOWN {counts['DOWN']} · MIXTO {counts['MIXTO']}"
+
+    counts = {"UP": 0, "DOWN": 0}
+    try:
+        rows = db.execute("""SELECT a.direction,o.direction
+            FROM kalshi_only_alerts a
+            JOIN kalshi_15m_outcomes o ON o.ticker=a.ticker
+            WHERE a.direction IN ('UP','DOWN') AND o.direction IN ('UP','DOWN')""").fetchall()
+        for predicted, actual in rows:
+            if predicted == actual:
+                counts[predicted] += 1
+    except sqlite3.Error:
+        log.exception("Could not calculate subscriber prediction acceptance counts")
+    return f"Aciertos: UP {counts['UP']} · DOWN {counts['DOWN']}"
+
+
+def subscriber_prediction_message(db, direction):
+    return f"{subscriber_direction(direction)}\\n{subscriber_acceptance_line(db)}"
+
+
 def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
     if broadcast and alerts_paused():
         log.info("Broadcast notification suppressed until ALERTS_PAUSED_UNTIL")
@@ -1589,7 +1628,7 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
         f"{previous_context}\n"
         f"{state} Estimación experimental; no garantiza el próximo movimiento."
     )
-    if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_direction(reversal_direction)):
+    if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_prediction_message(db, reversal_direction)):
         db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
             (ticker,event,direction,phase,sent_at) VALUES (?,?,?,?,?)""",
             (ticker, event, reversal_direction, phase, now))
@@ -1834,7 +1873,7 @@ def learned_signal(db, market, now):
         f"🎯 Contrato: {ticker}\n"
         "El aprendizaje usa resultados oficiales e historial; no garantiza el cierre."
     )
-    if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_direction(direction)):
+    if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_prediction_message(db, direction)):
         return
     db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
         (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
@@ -1990,7 +2029,7 @@ def opening_impulse_signal(db, market, now):
         f"⏳ Minuto actual del contrato: {elapsed//60:02d}:{elapsed%60:02d}\n"
         "Proyección experimental; espera confirmación del precio antes de operar."
     )
-    if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_direction(reversal)):
+    if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_prediction_message(db, reversal)):
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
             VALUES (?,?,?,?,?,?)""",
@@ -2106,7 +2145,7 @@ def signal(db, m, now, phase, kraken_direction=None):
     message, photo = forecast_display(
         ticker, phase_label, direction, confidence, start, first_target,
         projected, bias, bias_evidence, cycle_text)
-    if notify(message, db=db, broadcast=True, photo=photo, subscriber_msg=subscriber_direction(direction)):
+    if notify(message, db=db, broadcast=True, photo=photo, subscriber_msg=subscriber_prediction_message(db, direction)):
         alerted_phases.add(alert_key)
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
@@ -3306,13 +3345,13 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         "🏁 La liquidación oficial de BTC y ETH se informa por separado "
         "cuando Kalshi publique ambos resultados."
     )
-    combo_subscriber_msg = (
-        f"🔴 COMBO UP ⬆️\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
-        if btc_leg["direction"] == "UP" and eth_leg["direction"] == "UP"
-        else f"🟢 COMBO DOWN ⬇️\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
-        if btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN"
-        else f"🧩 COMBO MIXTO\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
-    )
+    if btc_leg["direction"] == "UP" and eth_leg["direction"] == "UP":
+        combo_label = "🔴 COMBO UP ⬆️"
+    elif btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN":
+        combo_label = "🟢 COMBO DOWN ⬇️"
+    else:
+        combo_label = f"🧩 COMBO MIXTO\\n{subscriber_direction(btc_leg['direction'])} · {subscriber_direction(eth_leg['direction'])}"
+    combo_subscriber_msg = f"{combo_label}\\n{subscriber_acceptance_line(db, combo=True)}"
     if not notify(message, db=db, broadcast=True,
                   subscriber_msg=combo_subscriber_msg):
         return
