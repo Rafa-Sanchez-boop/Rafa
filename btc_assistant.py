@@ -282,7 +282,7 @@ def public_signals_report(db, subscriber=False):
                 accepted[predicted] += 1
         direction = rows[0][3]
         label = "🔴 UP ⬆️" if direction == "UP" else "🟢 DOWN ⬇️"
-        return f"{label}\\nAciertos: UP {accepted['UP']} · DOWN {accepted['DOWN']}"
+        return f"{label}\nAciertos: UP {accepted['UP']} · DOWN {accepted['DOWN']}"
     lines = ["📊 RAFA — ÚLTIMAS SEÑALES PÚBLICAS"]
     for ticker, phase, sent_at, direction, official in rows:
         when = datetime.fromtimestamp(float(sent_at), timezone.utc).strftime("%m-%d %H:%M UTC")
@@ -331,8 +331,8 @@ def public_combo_report(db, subscriber=False):
         else:
             first = "🔴 UP ⬆️" if btc_pred == "UP" else "🟢 DOWN ⬇️"
             second = "🔴 UP ⬆️" if eth_pred == "UP" else "🟢 DOWN ⬇️"
-            direction = f"🧩 COMBO MIXTO\\n{first} · {second}"
-        return (f"{direction}\\nAciertos: UP {accepted['UP']} · "
+            direction = f"🧩 COMBO MIXTO\n{first} · {second}"
+        return (f"{direction}\nAciertos: UP {accepted['UP']} · "
                 f"DOWN {accepted['DOWN']} · MIXTO {accepted['MIXTO']}")
     lines = ["🧩 RAFA — ÚLTIMOS COMBOS BTC + ETH"]
     for btc_ticker, eth_ticker, issued_at, btc_pred, eth_pred, btc_result, eth_result in rows:
@@ -343,7 +343,7 @@ def public_combo_report(db, subscriber=False):
                       if btc_actual else " · resultado pendiente")
         eth_status = (f" · {'✅' if eth_pred == eth_actual else '❌'} resultado {eth_actual}"
                       if eth_actual else " · resultado pendiente")
-        lines.append(f"{when}\\nBTC {btc_ticker}: {btc_pred}{btc_status}\\nETH {eth_ticker}: {eth_pred}{eth_status}")
+        lines.append(f"{when}\nBTC {btc_ticker}: {btc_pred}{btc_status}\nETH {eth_ticker}: {eth_pred}{eth_status}")
     return "\n".join(lines)
 
 
