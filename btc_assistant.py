@@ -264,14 +264,25 @@ def recent_feedback_context(db):
         f"{note or ''}"
         for source, predicted, actual, target, high, low, reached, note in rows)
 
-def public_signals_report(db):
-    """Show public bot alerts without exposing owner-reported notes or account data."""
+def public_signals_report(db, subscriber=False):
+    """Show alerts to subscribers without contract details; preserve owner report."""
     rows = db.execute("""SELECT a.ticker,a.phase,a.sent_at,a.direction,o.direction
         FROM kalshi_only_alerts a
         LEFT JOIN kalshi_15m_outcomes o ON o.ticker=a.ticker
         ORDER BY a.sent_at DESC LIMIT 20""").fetchall()
     if not rows:
         return "Todavía no hay señales guardadas para mostrar."
+    if subscriber:
+        accepted = {"UP": 0, "DOWN": 0}
+        for _, _, _, predicted, actual in db.execute("""SELECT a.ticker,a.phase,a.sent_at,a.direction,o.direction
+            FROM kalshi_only_alerts a
+            JOIN kalshi_15m_outcomes o ON o.ticker=a.ticker
+            WHERE a.direction IN ('UP','DOWN') AND o.direction IN ('UP','DOWN')""").fetchall():
+            if predicted == actual:
+                accepted[predicted] += 1
+        direction = rows[0][3]
+        label = "🔴 UP ⬆️" if direction == "UP" else "🟢 DOWN ⬇️"
+        return f"{label}\\nAciertos: UP {accepted['UP']} · DOWN {accepted['DOWN']}"
     lines = ["📊 RAFA — ÚLTIMAS SEÑALES PÚBLICAS"]
     for ticker, phase, sent_at, direction, official in rows:
         when = datetime.fromtimestamp(float(sent_at), timezone.utc).strftime("%m-%d %H:%M UTC")
@@ -281,8 +292,8 @@ def public_signals_report(db):
     return "\n".join(lines)
 
 
-def public_combo_report(db):
-    """Show recent public BTC + ETH combo alerts and official outcomes only."""
+def public_combo_report(db, subscriber=False):
+    """Show minimal direction and acceptance counts to subscribers; preserve owner report."""
     try:
         rows = db.execute("""SELECT c.btc_ticker,c.eth_ticker,c.issued_at,
                 c.btc_direction,c.eth_direction,b.result,e.result
@@ -295,6 +306,34 @@ def public_combo_report(db):
         return "Todavía no hay combos guardados para mostrar."
     if not rows:
         return "Todavía no hay combos guardados para mostrar."
+    if subscriber:
+        accepted = {"UP": 0, "DOWN": 0, "MIXTO": 0}
+        try:
+            history = db.execute("""SELECT c.btc_direction,c.eth_direction,b.result,e.result
+                FROM kalshi_combo_forecasts c
+                JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+                JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+                WHERE c.alert_sent=1 AND b.result IN ('yes','no')
+                  AND e.result IN ('yes','no')""").fetchall()
+        except sqlite3.OperationalError:
+            history = []
+        for btc_pred, eth_pred, btc_result, eth_result in history:
+            btc_actual = "UP" if btc_result == "yes" else "DOWN"
+            eth_actual = "UP" if eth_result == "yes" else "DOWN"
+            if btc_pred == btc_actual and eth_pred == eth_actual:
+                label = btc_pred if btc_pred == eth_pred else "MIXTO"
+                accepted[label] += 1
+        btc_pred, eth_pred = rows[0][3], rows[0][4]
+        if btc_pred == eth_pred == "UP":
+            direction = "🔴 COMBO UP ⬆️"
+        elif btc_pred == eth_pred == "DOWN":
+            direction = "🟢 COMBO DOWN ⬇️"
+        else:
+            first = "🔴 UP ⬆️" if btc_pred == "UP" else "🟢 DOWN ⬇️"
+            second = "🔴 UP ⬆️" if eth_pred == "UP" else "🟢 DOWN ⬇️"
+            direction = f"🧩 COMBO MIXTO\\n{first} · {second}"
+        return (f"{direction}\\nAciertos: UP {accepted['UP']} · "
+                f"DOWN {accepted['DOWN']} · MIXTO {accepted['MIXTO']}")
     lines = ["🧩 RAFA — ÚLTIMOS COMBOS BTC + ETH"]
     for btc_ticker, eth_ticker, issued_at, btc_pred, eth_pred, btc_result, eth_result in rows:
         when = datetime.fromtimestamp(float(issued_at), timezone.utc).strftime("%m-%d %H:%M UTC")
@@ -304,7 +343,7 @@ def public_combo_report(db):
                       if btc_actual else " · resultado pendiente")
         eth_status = (f" · {'✅' if eth_pred == eth_actual else '❌'} resultado {eth_actual}"
                       if eth_actual else " · resultado pendiente")
-        lines.append(f"{when}\nBTC {btc_ticker}: {btc_pred}{btc_status}\nETH {eth_ticker}: {eth_pred}{eth_status}")
+        lines.append(f"{when}\\nBTC {btc_ticker}: {btc_pred}{btc_status}\\nETH {eth_ticker}: {eth_pred}{eth_status}")
     return "\n".join(lines)
 
 
@@ -648,9 +687,9 @@ def process_updates(db):
                 elif command == "/mercado":
                     reply = market_report(get_snapshot())
                 elif command == "/senales":
-                    reply = public_signals_report(db)
+                    reply = public_signals_report(db, subscriber=not is_owner)
                 elif command == "/combos":
-                    reply = public_combo_report(db)
+                    reply = public_combo_report(db, subscriber=not is_owner)
                 elif command == "/errores":
                     reply = feedback_report(db) if is_owner else "Ese historial personal es privado."
                 elif command == "/pregunta":
