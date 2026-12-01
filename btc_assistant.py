@@ -523,7 +523,7 @@ def access_admin(db, command, question):
 
 def help_text(is_owner=False):
     if not is_owner:
-        return "\\n".join([
+        return "\n".join([
             "🤖 RAFA — ACCESO DE SUSCRIPTOR",
             "/start — iniciar el bot",
             "/play — activar las alertas de predicciones y combos",
