@@ -1376,7 +1376,7 @@ def direction_label(direction):
 
 
 def subscriber_direction_label(direction):
-    return "🔴 UP ⬆️" if direction == "UP" else "🟢 DOWN ⬇️"
+    return "🟢 UP ⬆️" if direction == "UP" else "🔴 DOWN ⬇️"
 
 
 def subscriber_acceptance_line(db, combo=False):
@@ -1419,13 +1419,8 @@ def subscriber_signal_message(db, direction):
 
 
 def subscriber_combo_message(db, btc_direction, eth_direction):
-    if btc_direction == eth_direction == "UP":
-        label = "🔴 COMBO UP ⬆️"
-    elif btc_direction == eth_direction == "DOWN":
-        label = "🟢 COMBO DOWN ⬇️"
-    else:
-        label = (f"🧩 COMBO MIXTO\n{subscriber_direction_label(btc_direction)} · "
-                 f"{subscriber_direction_label(eth_direction)}")
+    label = (f"COMBO · BTC {subscriber_direction_label(btc_direction)} · "
+             f"ETH {subscriber_direction_label(eth_direction)}")
     return f"{label}\n{subscriber_acceptance_line(db, combo=True)}"
 
 
