@@ -3307,11 +3307,11 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         "cuando Kalshi publique ambos resultados."
     )
     combo_subscriber_msg = (
-        f"🔴 COMBO UP ⬆️\\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
+        f"🔴 COMBO UP ⬆️\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
         if btc_leg["direction"] == "UP" and eth_leg["direction"] == "UP"
-        else f"🟢 COMBO DOWN ⬇️\\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
+        else f"🟢 COMBO DOWN ⬇️\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
         if btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN"
-        else f"🧩 COMBO MIXTO\\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
+        else f"🧩 COMBO MIXTO\nBTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
     )
     if not notify(message, db=db, broadcast=True,
                   subscriber_msg=combo_subscriber_msg):
