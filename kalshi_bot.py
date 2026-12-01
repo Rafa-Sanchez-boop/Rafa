@@ -537,7 +537,7 @@ def alerts_paused(now=None):
 
 
 def subscriber_direction(direction):
-    return "UP ⬆️" if direction == "UP" else "DOWN ⬇️"
+    return "🟢 UP ⬆️" if direction == "UP" else "🔴 DOWN ⬇️"
 
 
 def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
@@ -3307,11 +3307,8 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         "cuando Kalshi publique ambos resultados."
     )
     combo_subscriber_msg = (
-        "COMBO PARA ARRIBA"
-        if btc_leg["direction"] == "UP" and eth_leg["direction"] == "UP"
-        else "COMBO PARA ABAJO"
-        if btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN"
-        else f"COMBO · BTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
+        f"COMBO · BTC {subscriber_direction(btc_leg['direction'])} · "
+        f"ETH {subscriber_direction(eth_leg['direction'])}"
     )
     if not notify(message, db=db, broadcast=True,
                   subscriber_msg=combo_subscriber_msg):
