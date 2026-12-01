@@ -41,6 +41,13 @@ COMMANDS = [
     {"command": "pregunta", "description": "Preguntar a la IA sobre BTC y el mercado"},
     {"command": "conversar", "description": "Abrir conversación con la IA"},
 ]
+SUBSCRIBER_COMMANDS = [
+    {"command": "start", "description": "Iniciar el bot"},
+    {"command": "play", "description": "Activar alertas de predicciones y combos"},
+    {"command": "senales", "description": "Ver la última predicción"},
+    {"command": "combos", "description": "Ver el último combo"},
+    {"command": "parar", "description": "Dejar de recibir alertas"},
+]
 OWNER_COMMANDS = COMMANDS + [
     {"command": "errores", "description": "Ver historial privado de resultados"},
     {"command": "invitar", "description": "Crear invitación de un solo uso"},
@@ -348,20 +355,84 @@ def recent_feedback_context(db):
         f"{note or ''}"
         for source, predicted, actual, target, high, low, reached, note in rows)
 
-def public_signals_report(db):
-    """Show public bot alerts without exposing owner-reported notes or account data."""
+def public_signals_report(db, subscriber=False):
+    """Show public alerts; subscribers only see direction and prior correct counts."""
     rows = db.execute("""SELECT a.ticker,a.phase,a.sent_at,a.direction,o.direction
         FROM kalshi_only_alerts a
         LEFT JOIN kalshi_15m_outcomes o ON o.ticker=a.ticker
         ORDER BY a.sent_at DESC LIMIT 20""").fetchall()
     if not rows:
         return "Todavía no hay señales guardadas para mostrar."
+    if subscriber:
+        accepted = {"UP": 0, "DOWN": 0}
+        history = db.execute("""SELECT f.predicted_direction,f.actual_direction
+            FROM kalshi_prediction_feedback f
+            WHERE f.status='evaluated' AND f.source='bot_forecast'
+              AND f.predicted_direction IN ('UP','DOWN')
+              AND f.actual_direction IN ('UP','DOWN')""").fetchall()
+        for predicted, actual in history:
+            if predicted == actual:
+                accepted[predicted] += 1
+        direction = rows[0][3]
+        label = "🔴 UP ⬆️" if direction == "UP" else "🟢 DOWN ⬇️"
+        return f"{label}\nAciertos: UP {accepted['UP']} · DOWN {accepted['DOWN']}"
     lines = ["📊 RAFA — ÚLTIMAS SEÑALES PÚBLICAS"]
     for ticker, phase, sent_at, direction, official in rows:
         when = datetime.fromtimestamp(float(sent_at), timezone.utc).strftime("%m-%d %H:%M UTC")
         phase_label = "primeros 5 min" if phase == "EARLY_5M" else "últimos 5 min" if phase == "LATE_5M" else phase
         outcome = f" | resultado oficial: {official}" if official else " | resultado pendiente"
         lines.append(f"{when} · {ticker} · {phase_label}: {direction}{outcome}")
+    return "\n".join(lines)
+
+
+def public_combo_report(db, subscriber=False):
+    """Show public combo alerts; subscribers only see direction and correct counts."""
+    try:
+        rows = db.execute("""SELECT c.btc_ticker,c.eth_ticker,c.issued_at,
+                c.btc_direction,c.eth_direction,b.result,e.result
+            FROM kalshi_combo_forecasts c
+            LEFT JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+            LEFT JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+            WHERE c.alert_sent=1
+            ORDER BY c.issued_at DESC LIMIT 10""").fetchall()
+    except sqlite3.OperationalError:
+        return "Todavía no hay combos guardados para mostrar."
+    if not rows:
+        return "Todavía no hay combos guardados para mostrar."
+    if subscriber:
+        accepted = {"UP": 0, "DOWN": 0, "MIXTO": 0}
+        history = db.execute("""SELECT c.btc_direction,c.eth_direction,b.result,e.result
+            FROM kalshi_combo_forecasts c
+            JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+            JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+            WHERE c.alert_sent=1 AND b.result IN ('yes','no')
+              AND e.result IN ('yes','no')""").fetchall()
+        for btc_pred, eth_pred, btc_result, eth_result in history:
+            btc_actual = "UP" if btc_result == "yes" else "DOWN"
+            eth_actual = "UP" if eth_result == "yes" else "DOWN"
+            if btc_pred == btc_actual and eth_pred == eth_actual:
+                accepted[btc_pred if btc_pred == eth_pred else "MIXTO"] += 1
+        btc_pred, eth_pred = rows[0][3], rows[0][4]
+        if btc_pred == eth_pred == "UP":
+            direction = "🔴 COMBO UP ⬆️"
+        elif btc_pred == eth_pred == "DOWN":
+            direction = "🟢 COMBO DOWN ⬇️"
+        else:
+            first = "🔴 UP ⬆️" if btc_pred == "UP" else "🟢 DOWN ⬇️"
+            second = "🔴 UP ⬆️" if eth_pred == "UP" else "🟢 DOWN ⬇️"
+            direction = f"🧩 COMBO MIXTO\n{first} · {second}"
+        return (f"{direction}\nAciertos: UP {accepted['UP']} · "
+                f"DOWN {accepted['DOWN']} · MIXTO {accepted['MIXTO']}")
+    lines = ["🧩 RAFA — ÚLTIMOS COMBOS BTC + ETH"]
+    for btc_ticker, eth_ticker, issued_at, btc_pred, eth_pred, btc_result, eth_result in rows:
+        when = datetime.fromtimestamp(float(issued_at), timezone.utc).strftime("%m-%d %H:%M UTC")
+        btc_actual = "UP" if btc_result == "yes" else "DOWN" if btc_result == "no" else None
+        eth_actual = "UP" if eth_result == "yes" else "DOWN" if eth_result == "no" else None
+        btc_status = (f" · {'✅' if btc_pred == btc_actual else '❌'} resultado {btc_actual}"
+                      if btc_actual else " · resultado pendiente")
+        eth_status = (f" · {'✅' if eth_pred == eth_actual else '❌'} resultado {eth_actual}"
+                      if eth_actual else " · resultado pendiente")
+        lines.append(f"{when}\nBTC {btc_ticker}: {btc_pred}{btc_status}\nETH {eth_ticker}: {eth_pred}{eth_status}")
     return "\n".join(lines)
 
 
@@ -642,6 +713,15 @@ def access_admin(db, command, question):
 
 
 def help_text(is_owner=False):
+    if not is_owner:
+        return "\n".join([
+            "🤖 RAFA — ACCESO DE SUSCRIPTOR",
+            "/start — iniciar el bot",
+            "/play — activar predicciones y combos",
+            "/senales — ver la última predicción",
+            "/combos — ver el último combo",
+            "/parar — dejar de recibir alertas",
+        ])
     lines = [
         "🤖 RAFA — COMANDOS",
         "/btc — precio BTC e indicadores: RSI, EMA, MACD, volumen y rangos",
@@ -667,6 +747,7 @@ def help_text(is_owner=False):
     ])
     return "\n".join(lines)
 
+
 def register_commands():
     log.info("Telegram assistant readiness: valid private owner ID=%s; OpenAI API key configured=%s",
              valid_private_id(OWNER_ID), bool(OPENAI_API_KEY))
@@ -675,7 +756,7 @@ def register_commands():
         return
     try:
         response = session.post(TELEGRAM_BASE + TOKEN + "/setMyCommands",
-                                json={"commands": COMMANDS}, timeout=10)
+                                json={"commands": SUBSCRIBER_COMMANDS}, timeout=10)
         response.raise_for_status()
         if OWNER_ID.lstrip("-").isdigit() and int(OWNER_ID) > 0:
             owner_response = session.post(
@@ -750,6 +831,8 @@ def process_updates(db):
                     reply = "No comparto contraseñas, claves API ni tokens por Telegram. Usa la configuración segura del servicio para gestionarlos."
                 elif not is_owner and sensitive_request:
                     reply = "No puedo compartir detalles internos ni información personal del bot o del propietario."
+                elif not is_owner and command not in ("/start", "/ayuda", "/help", "/play", "/parar", "/stop", "/senales", "/combos"):
+                    reply = "🔒 Para suscriptores solo están disponibles las predicciones y los combos. La IA es privada."
                 elif command in ("/start", "/ayuda", "/help"):
                     reply = help_text(is_owner)
                 elif command == "/play":
@@ -775,7 +858,9 @@ def process_updates(db):
                 elif command == "/mercado":
                     reply = market_report(get_snapshot())
                 elif command == "/senales":
-                    reply = public_signals_report(db)
+                    reply = public_signals_report(db, subscriber=not is_owner)
+                elif command == "/combos":
+                    reply = public_combo_report(db, subscriber=not is_owner)
                 elif command == "/errores":
                     reply = feedback_report(db) if is_owner else "Ese historial personal es privado."
                 elif command == "/pregunta":
