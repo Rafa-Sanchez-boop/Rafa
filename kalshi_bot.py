@@ -536,6 +536,10 @@ def alerts_paused(now=None):
     return False
 
 
+def subscriber_direction(direction):
+    return "UP ⬆️" if direction == "UP" else "DOWN ⬇️"
+
+
 def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
     if broadcast and alerts_paused():
         log.info("Broadcast notification suppressed until ALERTS_PAUSED_UNTIL")
@@ -1585,7 +1589,7 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
         f"{previous_context}\n"
         f"{state} Estimación experimental; no garantiza el próximo movimiento."
     )
-    if notify(message, db=db, broadcast=True, subscriber_msg=reversal_direction):
+    if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_direction(reversal_direction)):
         db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
             (ticker,event,direction,phase,sent_at) VALUES (?,?,?,?,?)""",
             (ticker, event, reversal_direction, phase, now))
@@ -1830,7 +1834,7 @@ def learned_signal(db, market, now):
         f"🎯 Contrato: {ticker}\n"
         "El aprendizaje usa resultados oficiales e historial; no garantiza el cierre."
     )
-    if not notify(message, db=db, broadcast=True, subscriber_msg=direction):
+    if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_direction(direction)):
         return
     db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
         (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
@@ -1986,7 +1990,7 @@ def opening_impulse_signal(db, market, now):
         f"⏳ Minuto actual del contrato: {elapsed//60:02d}:{elapsed%60:02d}\n"
         "Proyección experimental; espera confirmación del precio antes de operar."
     )
-    if notify(message, db=db, broadcast=True, subscriber_msg=reversal):
+    if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_direction(reversal)):
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
             VALUES (?,?,?,?,?,?)""",
@@ -2102,7 +2106,7 @@ def signal(db, m, now, phase, kraken_direction=None):
     message, photo = forecast_display(
         ticker, phase_label, direction, confidence, start, first_target,
         projected, bias, bias_evidence, cycle_text)
-    if notify(message, db=db, broadcast=True, photo=photo, subscriber_msg=direction):
+    if notify(message, db=db, broadcast=True, photo=photo, subscriber_msg=subscriber_direction(direction)):
         alerted_phases.add(alert_key)
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
@@ -3307,7 +3311,7 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         if btc_leg["direction"] == "UP" and eth_leg["direction"] == "UP"
         else "COMBO PARA ABAJO"
         if btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN"
-        else f"COMBO · BTC {btc_leg['direction']} · ETH {eth_leg['direction']}"
+        else f"COMBO · BTC {subscriber_direction(btc_leg['direction'])} · ETH {subscriber_direction(eth_leg['direction'])}"
     )
     if not notify(message, db=db, broadcast=True,
                   subscriber_msg=combo_subscriber_msg):
