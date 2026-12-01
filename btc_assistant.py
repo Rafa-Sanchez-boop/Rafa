@@ -36,6 +36,7 @@ COMMANDS = [
     {"command": "ciclo", "description": "Ver fase del ciclo corto de BTC"},
     {"command": "mercado", "description": "Ver mercado BTC de Kalshi"},
     {"command": "senales", "description": "Ver las últimas señales de Rafa"},
+    {"command": "combos", "description": "Ver los últimos combos BTC + ETH"},
     {"command": "parar", "description": "Dejar de recibir avisos"},
     {"command": "pregunta", "description": "Preguntar a la IA sobre BTC y el mercado"},
 ]
@@ -273,6 +274,33 @@ def public_signals_report(db):
     return "\n".join(lines)
 
 
+def public_combo_report(db):
+    """Show recent public BTC + ETH combo alerts and official outcomes only."""
+    try:
+        rows = db.execute("""SELECT c.btc_ticker,c.eth_ticker,c.issued_at,
+                c.btc_direction,c.eth_direction,b.result,e.result
+            FROM kalshi_combo_forecasts c
+            LEFT JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+            LEFT JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+            WHERE c.alert_sent=1
+            ORDER BY c.issued_at DESC LIMIT 10""").fetchall()
+    except sqlite3.OperationalError:
+        return "Todavía no hay combos guardados para mostrar."
+    if not rows:
+        return "Todavía no hay combos guardados para mostrar."
+    lines = ["🧩 RAFA — ÚLTIMOS COMBOS BTC + ETH"]
+    for btc_ticker, eth_ticker, issued_at, btc_pred, eth_pred, btc_result, eth_result in rows:
+        when = datetime.fromtimestamp(float(issued_at), timezone.utc).strftime("%m-%d %H:%M UTC")
+        btc_actual = "UP" if btc_result == "yes" else "DOWN" if btc_result == "no" else None
+        eth_actual = "UP" if eth_result == "yes" else "DOWN" if eth_result == "no" else None
+        btc_status = (f" · {'✅' if btc_pred == btc_actual else '❌'} resultado {btc_actual}"
+                      if btc_actual else " · resultado pendiente")
+        eth_status = (f" · {'✅' if eth_pred == eth_actual else '❌'} resultado {eth_actual}"
+                      if eth_actual else " · resultado pendiente")
+        lines.append(f"{when}\nBTC {btc_ticker}: {btc_pred}{btc_status}\nETH {eth_ticker}: {eth_pred}{eth_status}")
+    return "\n".join(lines)
+
+
 def feedback_report(db):
     evaluated = db.execute("""SELECT predicted_direction, actual_direction,
                                       target_reached
@@ -487,24 +515,31 @@ def access_admin(db, command, question):
 
 
 def help_text(is_owner=False):
+    if not is_owner:
+        return "\\n".join([
+            "🤖 RAFA — ACCESO DE SUSCRIPTOR",
+            "/start — iniciar el bot",
+            "/play — activar las alertas de predicciones y combos",
+            "/senales — ver las últimas predicciones",
+            "/combos — ver los últimos combos BTC + ETH",
+            "/parar — dejar de recibir alertas",
+        ])
     lines = [
         "🤖 RAFA — COMANDOS",
         "/btc — precio BTC e indicadores: RSI, EMA, MACD, volumen y rangos",
         "/ciclo — fase observada del ciclo corto y niveles",
         "/mercado — contrato BTC15M activo de Kalshi",
         "/senales — ver las últimas señales de Rafa",
+        "/combos — ver los últimos combos BTC + ETH",
         "/play — activar señales, revisiones y resultados en este chat",
         "/start — abrir bienvenida; usa /play para activar los avisos",
         "/parar — dejar de recibir avisos",
-    ]
-    if is_owner:
-        lines.extend(["/errores — ver historial privado de resultados",
-                      "/invitar — generar enlace de un solo uso (24 horas)",
-                      "/autorizar ID — autorizar un usuario",
-                      "/expulsar ID — quitar acceso",
-                      "/invitados — ver IDs autorizados",
-                      "/cancelarinvitaciones — anular enlaces pendientes"])
-    lines.extend([
+        "/errores — ver historial privado de resultados",
+        "/invitar — generar enlace de un solo uso (24 horas)",
+        "/autorizar ID — autorizar un usuario",
+        "/expulsar ID — quitar acceso",
+        "/invitados — ver IDs autorizados",
+        "/cancelarinvitaciones — anular enlaces pendientes",
         "/pregunta tu pregunta — consultar la IA con datos actuales",
         "También puedes escribir una pregunta normal en el chat.",
         "No se fija una cantidad de contratos: inclúyela solo si quieres calcular un escenario.",
@@ -516,7 +551,7 @@ def register_commands():
         return
     try:
         response = session.post(TELEGRAM_BASE + TOKEN + "/setMyCommands",
-                                json={"commands": [{"command": "start", "description": "Abrir bot privado"}]}, timeout=10)
+                                json={"commands": COMMANDS, "scope": {"type": "default"}}, timeout=10)
         response.raise_for_status()
         if OWNER_ID.lstrip("-").isdigit() and int(OWNER_ID) > 0:
             owner_response = session.post(
@@ -587,6 +622,8 @@ def process_updates(db):
                     reply = "No comparto contraseñas, claves API ni tokens por Telegram. Usa la configuración segura del servicio para gestionarlos."
                 elif not is_owner and sensitive_request:
                     reply = "No puedo compartir detalles internos ni información personal del bot o del propietario."
+                elif not is_owner and command not in ("/start", "/ayuda", "/help", "/play", "/parar", "/stop", "/senales", "/combos"):
+                    reply = "🔒 Tu acceso incluye solo predicciones y combos. La IA y las demás funciones son privadas."
                 elif command in ("/start", "/ayuda", "/help"):
                     reply = help_text(is_owner)
                 elif command == "/play":
@@ -605,6 +642,8 @@ def process_updates(db):
                     reply = market_report(get_snapshot())
                 elif command == "/senales":
                     reply = public_signals_report(db)
+                elif command == "/combos":
+                    reply = public_combo_report(db)
                 elif command == "/errores":
                     reply = feedback_report(db) if is_owner else "Ese historial personal es privado."
                 elif command == "/pregunta":
