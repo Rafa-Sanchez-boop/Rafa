@@ -1606,11 +1606,11 @@ def probability_for_side(yes_mid, direction):
 
 
 def kalshi_probability_target_signal(db, ticker, opened_at, now, close_at):
-    """Estimate whether live Kalshi odds are moving toward 70% on either side."""
+    """Estimate a move toward 70% from a 30-second window and 3-point minimum."""
     rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
         ORDER BY observed_at""",
-        (ticker, max(opened_at, now-60), now)).fetchall()
+        (ticker, max(opened_at, now-30), now)).fetchall()
     points = [(float(t), dec(mid)) for t, mid in rows]
     points = [(t, mid) for t, mid in points if mid is not None]
     if len(points) < 2 or now-points[-1][0] > 15:
@@ -1622,7 +1622,7 @@ def kalshi_probability_target_signal(db, ticker, opened_at, now, close_at):
         return None
 
     change = current_mid-first_mid
-    if change == 0:
+    if abs(change) < Decimal("0.03"):
         return None
     direction = "UP" if change > 0 else "DOWN"
     current_probability = probability_for_side(current_mid, direction)
