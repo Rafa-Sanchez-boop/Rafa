@@ -536,19 +536,23 @@ def alerts_paused(now=None):
     return False
 
 
-def notify(msg, db=None, broadcast=False, photo=None):
+def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
     if broadcast and alerts_paused():
         log.info("Broadcast notification suppressed until ALERTS_PAUSED_UNTIL")
         return False
     if not TOKEN:
         log.warning("Telegram not configured")
         return False
+    owner_id = (str(btc_assistant.OWNER_ID)
+                if btc_assistant.valid_private_id(btc_assistant.OWNER_ID) else "")
     if broadcast and db is not None:
         recipients = {str(row[0]) for row in db.execute(
             "SELECT chat_id FROM telegram_subscribers").fetchall()
             if btc_assistant.allowed(db, str(row[0]))}
+        if owner_id:
+            recipients.add(owner_id)
     else:
-        recipients = {btc_assistant.OWNER_ID} if btc_assistant.valid_private_id(btc_assistant.OWNER_ID) else set()
+        recipients = {owner_id} if owner_id else set()
     recipients.discard("")
     if not recipients:
         log.warning("Telegram has no subscribed recipients")
@@ -556,19 +560,24 @@ def notify(msg, db=None, broadcast=False, photo=None):
 
     delivered = False
     for recipient in recipients:
+        is_owner = bool(owner_id) and recipient == owner_id
+        recipient_msg = msg if (not broadcast or is_owner) else subscriber_msg
+        if recipient_msg is None:
+            continue
+        recipient_photo = photo if (not broadcast or is_owner) else None
         try:
             response = None
-            if photo is not None:
+            if recipient_photo is not None:
                 response = http.post(
                     "https://api.telegram.org/bot" + TOKEN + "/sendPhoto",
-                    data={"chat_id": recipient, "caption": msg[:1024]},
-                    files={"photo": ("rafa_signal.png", photo, "image/png")}, timeout=20)
+                    data={"chat_id": recipient, "caption": recipient_msg[:1024]},
+                    files={"photo": ("rafa_signal.png", recipient_photo, "image/png")}, timeout=20)
                 if response.status_code in (400, 413, 415):
                     response = None
             if response is None:
                 response = http.post(
                     "https://api.telegram.org/bot" + TOKEN + "/sendMessage",
-                    json={"chat_id": recipient, "text": msg[:4000]}, timeout=15)
+                    json={"chat_id": recipient, "text": recipient_msg[:4000]}, timeout=15)
             if response.ok and response.json().get("ok"):
                 delivered = True
             elif broadcast and db is not None and response.status_code in (400, 403):
@@ -1576,7 +1585,7 @@ def send_reversal_event(db, ticker, phase, base_direction, reversal_direction,
         f"{previous_context}\n"
         f"{state} Estimación experimental; no garantiza el próximo movimiento."
     )
-    if notify(message, db=db, broadcast=True):
+    if notify(message, db=db, broadcast=True, subscriber_msg=reversal_direction):
         db.execute("""INSERT OR IGNORE INTO kalshi_reversal_alert_events
             (ticker,event,direction,phase,sent_at) VALUES (?,?,?,?,?)""",
             (ticker, event, reversal_direction, phase, now))
@@ -1821,7 +1830,7 @@ def learned_signal(db, market, now):
         f"🎯 Contrato: {ticker}\n"
         "El aprendizaje usa resultados oficiales e historial; no garantiza el cierre."
     )
-    if not notify(message, db=db, broadcast=True):
+    if not notify(message, db=db, broadcast=True, subscriber_msg=direction):
         return
     db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
         (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
@@ -1977,7 +1986,7 @@ def opening_impulse_signal(db, market, now):
         f"⏳ Minuto actual del contrato: {elapsed//60:02d}:{elapsed%60:02d}\n"
         "Proyección experimental; espera confirmación del precio antes de operar."
     )
-    if notify(message, db=db, broadcast=True):
+    if notify(message, db=db, broadcast=True, subscriber_msg=reversal):
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
             VALUES (?,?,?,?,?,?)""",
@@ -2093,7 +2102,7 @@ def signal(db, m, now, phase, kraken_direction=None):
     message, photo = forecast_display(
         ticker, phase_label, direction, confidence, start, first_target,
         projected, bias, bias_evidence, cycle_text)
-    if notify(message, db=db, broadcast=True, photo=photo):
+    if notify(message, db=db, broadcast=True, photo=photo, subscriber_msg=direction):
         alerted_phases.add(alert_key)
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
@@ -3293,7 +3302,15 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         "🏁 La liquidación oficial de BTC y ETH se informa por separado "
         "cuando Kalshi publique ambos resultados."
     )
-    if not notify(message, db=db, broadcast=True):
+    combo_subscriber_msg = (
+        "COMBO PARA ARRIBA"
+        if btc_leg["direction"] == "UP" and eth_leg["direction"] == "UP"
+        else "COMBO PARA ABAJO"
+        if btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN"
+        else None
+    )
+    if not notify(message, db=db, broadcast=True,
+                  subscriber_msg=combo_subscriber_msg):
         return
     record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
     if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
