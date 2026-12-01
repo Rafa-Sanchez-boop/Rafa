@@ -40,6 +40,13 @@ COMMANDS = [
     {"command": "parar", "description": "Dejar de recibir avisos"},
     {"command": "pregunta", "description": "Preguntar a la IA sobre BTC y el mercado"},
 ]
+SUBSCRIBER_COMMANDS = [
+    {"command": "start", "description": "Iniciar el bot"},
+    {"command": "play", "description": "Activar alertas de predicciones y combos"},
+    {"command": "senales", "description": "Ver las últimas predicciones"},
+    {"command": "combos", "description": "Ver los últimos combos BTC + ETH"},
+    {"command": "parar", "description": "Dejar de recibir alertas"},
+]
 OWNER_COMMANDS = COMMANDS + [
     {"command": "errores", "description": "Ver historial privado de resultados"},
     {"command": "invitar", "description": "Crear invitación de un solo uso"},
@@ -551,7 +558,7 @@ def register_commands():
         return
     try:
         response = session.post(TELEGRAM_BASE + TOKEN + "/setMyCommands",
-                                json={"commands": COMMANDS, "scope": {"type": "default"}}, timeout=10)
+                                json={"commands": SUBSCRIBER_COMMANDS, "scope": {"type": "default"}}, timeout=10)
         response.raise_for_status()
         if OWNER_ID.lstrip("-").isdigit() and int(OWNER_ID) > 0:
             owner_response = session.post(
