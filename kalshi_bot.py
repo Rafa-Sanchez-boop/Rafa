@@ -576,7 +576,7 @@ def subscriber_acceptance_line(db, combo=False):
 
 
 def subscriber_prediction_message(db, direction):
-    return f"{subscriber_direction(direction)}\\n{subscriber_acceptance_line(db)}"
+    return f"{subscriber_direction(direction)}\n{subscriber_acceptance_line(db)}"
 
 
 def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
@@ -3350,8 +3350,8 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     elif btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN":
         combo_label = "🟢 COMBO DOWN ⬇️"
     else:
-        combo_label = f"🧩 COMBO MIXTO\\n{subscriber_direction(btc_leg['direction'])} · {subscriber_direction(eth_leg['direction'])}"
-    combo_subscriber_msg = f"{combo_label}\\n{subscriber_acceptance_line(db, combo=True)}"
+        combo_label = f"🧩 COMBO MIXTO\n{subscriber_direction(btc_leg['direction'])} · {subscriber_direction(eth_leg['direction'])}"
+    combo_subscriber_msg = f"{combo_label}\n{subscriber_acceptance_line(db, combo=True)}"
     if not notify(message, db=db, broadcast=True,
                   subscriber_msg=combo_subscriber_msg):
         return
