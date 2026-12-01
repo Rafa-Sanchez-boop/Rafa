@@ -3307,7 +3307,7 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         if btc_leg["direction"] == "UP" and eth_leg["direction"] == "UP"
         else "COMBO PARA ABAJO"
         if btc_leg["direction"] == "DOWN" and eth_leg["direction"] == "DOWN"
-        else None
+        else f"COMBO · BTC {btc_leg['direction']} · ETH {eth_leg['direction']}"
     )
     if not notify(message, db=db, broadcast=True,
                   subscriber_msg=combo_subscriber_msg):
