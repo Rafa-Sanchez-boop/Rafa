@@ -2307,7 +2307,7 @@ def mid_contract_analysis_signal(db, market, now):
     accuracy, accuracy_count = mid_contract_analysis_accuracy(db, direction)
     confirmation = ""
     if accuracy is not None and accuracy_count >= 30 and accuracy > 0.80:
-        confirmation = f"✅ CONFIRMADO {direction_label(direction)} 100%\\n"
+        confirmation = f"✅ CONFIRMADO {direction_label(direction)} 100%\n"
     if accuracy is None or accuracy_count < 30:
         accuracy_text = f"📊 Acierto histórico de esta fase: reuniendo muestra ({accuracy_count}/30)."
     else:
@@ -2330,18 +2330,18 @@ def mid_contract_analysis_signal(db, market, now):
     closed_text = (f"Últimos {len(closed)} cierres oficiales: UP {closed_up} · DOWN {closed_down}."
                    if closed else "Cierres oficiales recientes: todavía no hay datos.")
     message = (
-        f"🧭 BTC 15M · ANÁLISIS DESPUÉS DE 5 MIN\\n"
-        f"🧾 Contrato: {ticker}\\n"
-        f"🔮 Proyección al cierre: {direction_label(direction)}\\n"
+        f"🧭 BTC 15M · ANÁLISIS DESPUÉS DE 5 MIN\n"
+        f"🧾 Contrato: {ticker}\n"
+        f"🔮 Proyección al cierre: {direction_label(direction)}\n"
         f"{confirmation}"
         f"📊 Kalshi ahora: UP {mid:.0%} · DOWN {1-mid:.0%}; "
-        f"cambio desde inicio {since_open_change:+.1%}; último minuto {one_minute_change:+.1%}.\\n"
+        f"cambio desde inicio {since_open_change:+.1%}; último minuto {one_minute_change:+.1%}.\n"
         f"📈 Trayectoria del contrato: YES sobre 50¢ en {above_share:.0%} de muestras; "
-        f"{crossings} cruces de 50¢.\\n"
-        f"📚 {closed_text}\\n"
-        f"🛒 {buying_text}\\n"
-        f"📉 Kraken, velas cerradas: {candle_text}.\\n"
-        f"{accuracy_text}\\n"
+        f"{crossings} cruces de 50¢.\n"
+        f"📚 {closed_text}\n"
+        f"🛒 {buying_text}\n"
+        f"📉 Kraken, velas cerradas: {candle_text}.\n"
+        f"{accuracy_text}\n"
         "Análisis estimado con mercado actual, operaciones recientes, velas y resultados oficiales previos."
     )
     if not notify(message, db=db):
