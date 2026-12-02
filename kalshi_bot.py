@@ -2291,6 +2291,10 @@ def signal(db, m, now, phase, kraken_direction=None):
     message, photo = forecast_display(
         ticker, phase_label, direction, confidence, start, first_target,
         projected, bias, bias_evidence, cycle_text)
+    if phase == "LAST_5M" and confidence is not None and confidence > 80:
+        confirmation = f"✅ CONFIRMADO {direction_label(direction)} 100%"
+        header = f"{direction_label(direction)} · {phase_label}"
+        message = message.replace(header, f"{header}\n{confirmation}", 1)
     if notify(message, db=db, broadcast=True, photo=photo,
                subscriber_msg=subscriber_signal_message(db, direction)):
         alerted_phases.add(alert_key)
