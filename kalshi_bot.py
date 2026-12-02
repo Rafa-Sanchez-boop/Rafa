@@ -1257,6 +1257,7 @@ def rafa_candle_context(db, ticker, phase, now):
     db.execute("INSERT OR IGNORE INTO rafa_candle_context VALUES (?,?,?,?)",
                (ticker,phase,now,json.dumps(features)))
     log.info("Rafa candle context %s %s intervals=%s",ticker,phase,list(features))
+    return features
 
 def shadow_record(db, ticker, phase, now, direction, q, change, volume, kraken_direction):
     hour = time.gmtime(now).tm_hour
@@ -2191,6 +2192,176 @@ def opening_impulse_signal(db, market, now):
                  ticker, impulse, reversal)
 
 
+def recent_kalshi_trade_flow(ticker, now):
+    """Summarize aggressive UP and DOWN purchases in the last minute."""
+    payload = get_json("/markets/trades", {
+        "ticker": ticker, "min_ts": int(now-60), "limit": 1000
+    })
+    if not payload:
+        return {"up_buys": Decimal(0), "down_buys": Decimal(0), "trades": 0}
+    up_buys = down_buys = Decimal(0)
+    trade_count = 0
+    for trade in payload.get("trades", []):
+        outcome = str(trade.get("taker_outcome_side") or trade.get("side") or "").lower()
+        book_side = str(trade.get("taker_book_side") or "").lower()
+        action = str(trade.get("action") or "").lower()
+        if book_side == "bid":
+            action = "buy"
+        elif book_side == "ask":
+            action = "sell"
+        count = dec(trade.get("count_fp", trade.get("count", 0)))
+        if outcome not in ("yes", "no") or count is None or count <= 0:
+            continue
+        if action == "buy":
+            if outcome == "yes":
+                up_buys += count
+            else:
+                down_buys += count
+            trade_count += 1
+    return {"up_buys": up_buys, "down_buys": down_buys, "trades": trade_count}
+
+
+def mid_contract_analysis_accuracy(db, direction):
+    """Return the official settlement hit rate for previous minute-five signals."""
+    rows = db.execute("""SELECT predicted_direction=actual_direction
+        FROM kalshi_prediction_feedback
+        WHERE status='evaluated' AND source='bot_forecast'
+          AND phase='MID_5M' AND predicted_direction=?
+          AND actual_direction IN ('UP','DOWN')
+        ORDER BY evaluated_at DESC LIMIT 100""", (direction,)).fetchall()
+    count = len(rows)
+    return (sum(bool(row[0]) for row in rows)/count if count else None, count)
+
+
+def mid_contract_analysis_signal(db, market, now):
+    """Send one owner-only closing-direction analysis after five minutes."""
+    ticker = market.get("ticker", "")
+    if not ticker or not ticker.startswith(SERIES + "-"):
+        return
+    opened_at, close_at = ts(market.get("open_time")), ts(market.get("close_time"))
+    if (opened_at is None or close_at is None or close_at <= now
+            or abs((close_at-opened_at)-900) > 60 or now-opened_at < 300):
+        return
+    phase = "MID_5M"
+    alert_key = (ticker, phase)
+    if alert_key in alerted_phases:
+        return
+    if db.execute("SELECT 1 FROM kalshi_only_alerts WHERE ticker=? AND phase=? LIMIT 1",
+                  (ticker, phase)).fetchone():
+        alerted_phases.add(alert_key)
+        return
+    q = quote(market)
+    if q is None:
+        return
+    _, _, mid = q
+    points = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
+        WHERE ticker=? AND observed_at>=? AND observed_at<=?
+        ORDER BY observed_at""", (ticker, opened_at, now)).fetchall()
+    path = [(float(t), dec(value)) for t, value in points if dec(value) is not None]
+    if len(path) < 12:
+        log.info("Minute-five analysis waiting for Kalshi samples: %s", ticker)
+        return
+
+    open_mid = path[0][1]
+    prior = next(((t, value) for t, value in reversed(path) if t <= now-60), None)
+    one_minute_change = mid-prior[1] if prior and now-prior[0] <= 35 else Decimal(0)
+    since_open_change = mid-open_mid
+    above_share = sum(value >= Decimal("0.50") for _, value in path)/len(path)
+    crossings = sum((a >= Decimal("0.50")) != (b >= Decimal("0.50"))
+                    for (_, a), (_, b) in zip(path, path[1:]))
+
+    closed = db.execute("""SELECT ticker,direction,close_time FROM kalshi_15m_outcomes
+        WHERE close_time<? AND direction IN ('UP','DOWN')
+        ORDER BY close_time DESC LIMIT 20""", (int(opened_at),)).fetchall()
+    closed_up = sum(direction == "UP" for _, direction, _ in closed)
+    closed_down = len(closed)-closed_up
+    history_score = ((closed_up-closed_down)/len(closed)) if closed else 0.0
+
+    trade_flow = recent_kalshi_trade_flow(ticker, now)
+    bought_total = trade_flow["up_buys"]+trade_flow["down_buys"]
+    flow_score = (float((trade_flow["up_buys"]-trade_flow["down_buys"])/bought_total)
+                  if bought_total else 0.0)
+
+    candles = rafa_candle_context(db, ticker, phase, now) or {}
+    candle_votes = []
+    for interval, scale in (("1", 0.001), ("5", 0.0025), ("15", 0.006)):
+        item = candles.get(interval) or {}
+        movement = item.get("return")
+        if movement is not None:
+            candle_votes.append(max(-1.0, min(1.0, float(movement)/scale)))
+    candle_score = sum(candle_votes)/len(candle_votes) if candle_votes else 0.0
+
+    learned = learned_direction(db, market, "BTC", now, phase)
+    learned_direction_value = learned[0] if learned else None
+    learned_score = (1.0 if learned_direction_value == "UP" else
+                     -1.0 if learned_direction_value == "DOWN" else 0.0)
+    market_score = max(-1.0, min(1.0, float((mid-Decimal("0.50"))/Decimal("0.15"))))
+    path_score = max(-1.0, min(1.0, float(since_open_change/Decimal("0.05"))))
+    short_score = max(-1.0, min(1.0, float(one_minute_change/Decimal("0.025"))))
+    score = (0.28*market_score + 0.18*path_score + 0.14*short_score
+             + 0.16*flow_score + 0.12*history_score
+             + 0.08*candle_score + 0.04*learned_score)
+    direction = "UP" if score > 0 else "DOWN" if score < 0 else (
+        learned_direction_value or ("UP" if mid >= Decimal("0.50") else "DOWN"))
+
+    accuracy, accuracy_count = mid_contract_analysis_accuracy(db, direction)
+    confirmation = ""
+    if accuracy is not None and accuracy_count >= 30 and accuracy > 0.80:
+        confirmation = f"✅ CONFIRMADO {direction_label(direction)} 100%\\n"
+    if accuracy is None or accuracy_count < 30:
+        accuracy_text = f"📊 Acierto histórico de esta fase: reuniendo muestra ({accuracy_count}/30)."
+    else:
+        accuracy_text = (f"📊 Acierto histórico MID_5M para {direction}: "
+                         f"{accuracy:.0%} (n={accuracy_count}).")
+
+    candle_parts = []
+    for interval in ("1", "5", "15"):
+        item = candles.get(interval) or {}
+        movement = item.get("return")
+        if movement is not None:
+            candle_parts.append(f"{interval}m {float(movement):+.2%}")
+    candle_text = " · ".join(candle_parts) if candle_parts else "velas cerradas no disponibles"
+    if trade_flow["trades"]:
+        buying_text = (f"Compras ejecutadas (60s): UP {trade_flow['up_buys']:,.2f} "
+                       f"· DOWN {trade_flow['down_buys']:,.2f} contratos "
+                       f"(n={trade_flow['trades']}).")
+    else:
+        buying_text = "Compras ejecutadas (60s): sin datos de operaciones clasificables."
+    closed_text = (f"Últimos {len(closed)} cierres oficiales: UP {closed_up} · DOWN {closed_down}."
+                   if closed else "Cierres oficiales recientes: todavía no hay datos.")
+    message = (
+        f"🧭 BTC 15M · ANÁLISIS DESPUÉS DE 5 MIN\\n"
+        f"🧾 Contrato: {ticker}\\n"
+        f"🔮 Proyección al cierre: {direction_label(direction)}\\n"
+        f"{confirmation}"
+        f"📊 Kalshi ahora: UP {mid:.0%} · DOWN {1-mid:.0%}; "
+        f"cambio desde inicio {since_open_change:+.1%}; último minuto {one_minute_change:+.1%}.\\n"
+        f"📈 Trayectoria del contrato: YES sobre 50¢ en {above_share:.0%} de muestras; "
+        f"{crossings} cruces de 50¢.\\n"
+        f"📚 {closed_text}\\n"
+        f"🛒 {buying_text}\\n"
+        f"📉 Kraken, velas cerradas: {candle_text}.\\n"
+        f"{accuracy_text}\\n"
+        "Análisis estimado con mercado actual, operaciones recientes, velas y resultados oficiales previos."
+    )
+    if not notify(message, db=db):
+        return
+    alerted_phases.add(alert_key)
+    db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
+        (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
+        VALUES (?,?,?,?,?,?)""",
+        (ticker, phase, now, direction, BOT_VERSION, RULES_SNAPSHOT))
+    db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
+        (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
+         target_price,status,source,bot_version,rules_snapshot,model_features)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (f"kalshi-cycle:{ticker}:{phase}", ticker, phase, direction, now,
+         close_at, None, None, "pending", "bot_forecast", BOT_VERSION,
+         RULES_SNAPSHOT, None))
+    log.info("Owner-only minute-five BTC closing analysis sent: %s %s score=%.3f",
+             ticker, direction, score)
+
+
 def signal(db, m, now, phase, kraken_direction=None):
     """Issue opening or final-five-minute BTC forecasts; Kalshi sets direction."""
     ticker = m["ticker"]
@@ -2888,7 +3059,7 @@ def check_results(db, now):
                         note='Scored against Kalshi official settlement.'
                     WHERE id=? AND status='pending'""",
                     (actual_direction, now, feedback_id))
-            elif phase in ("EARLY_5M", "LAST_5M"):
+            elif phase in ("EARLY_5M", "LAST_5M", "MID_5M"):
                 feedback_id = f"kalshi-cycle:{ticker}:{phase}"
                 feedback = db.execute(
                     "SELECT start_price FROM kalshi_prediction_feedback WHERE id=?",
@@ -3580,6 +3751,7 @@ def scan(predictions_enabled=True):
             open_btc.append(market)
             if predictions_enabled:
                 monitor_kalshi_reversal(db, market, now, opened, closes)
+                mid_contract_analysis_signal(db, market, now)
 
                 # The combo alert below remains on its existing independent schedule.
         if eth_payload is not None:
