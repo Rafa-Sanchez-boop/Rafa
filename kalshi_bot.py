@@ -2113,7 +2113,7 @@ def signal(db, m, now, phase, kraken_direction=None):
         else:
             confidence_label = f"🟡 {direction_label(direction)} 50%"
         header = f"{direction_label(direction)} · {phase_label}"
-        message = message.replace(header, f"{header}\\n{confidence_label}", 1)
+        message = message.replace(header, f"{header}\n{confidence_label}", 1)
         subscriber_message = confidence_label
     if notify(message, db=db, broadcast=True, photo=photo, subscriber_msg=subscriber_message):
         alerted_phases.add(alert_key)
