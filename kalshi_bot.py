@@ -2344,7 +2344,9 @@ def mid_contract_analysis_signal(db, market, now):
         f"{accuracy_text}\n"
         "Análisis estimado con mercado actual, operaciones recientes, velas y resultados oficiales previos."
     )
-    if not notify(message, db=db):
+    ending = "ARRIBA" if direction == "UP" else "ABAJO"
+    subscriber_message = f"TERMINARÁ {ending} {subscriber_direction_label(direction)}"
+    if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         return
     alerted_phases.add(alert_key)
     db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
@@ -2358,7 +2360,7 @@ def mid_contract_analysis_signal(db, market, now):
         (f"kalshi-cycle:{ticker}:{phase}", ticker, phase, direction, now,
          close_at, None, None, "pending", "bot_forecast", BOT_VERSION,
          RULES_SNAPSHOT, None))
-    log.info("Owner-only minute-five BTC closing analysis sent: %s %s score=%.3f",
+    log.info("Minute-five BTC closing analysis sent: %s %s score=%.3f",
              ticker, direction, score)
 
 
