@@ -29,6 +29,13 @@ EARLY_ENTRY_MIN_SPOT_30S = Decimal("0.00025")
 EARLY_ENTRY_MIN_SPOT_15S = Decimal("0.00012")
 FALSE_IMPULSE_MIN_MOVE = Decimal("0.025")
 FALSE_IMPULSE_MIN_RETRACE = Decimal("0.010")
+EXTREME_REVERSAL_ALERTS_ENABLED = True
+EXTREME_REVERSAL_START_PROBABILITY = Decimal("0.90")
+EXTREME_REVERSAL_MIN_RETRACE = Decimal("0.03")
+EXTREME_REVERSAL_MIN_CURRENT_FAVORITE = Decimal("0.70")
+EXTREME_REVERSAL_LOOKBACK_SECONDS = 30
+EXTREME_REVERSAL_MIN_SAMPLES = 4
+EXTREME_REVERSAL_MIN_AGAINST_STEPS = 3
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
 COMBO_BTC_DIRECTION_TRIAL_ENABLED = False
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
@@ -54,6 +61,7 @@ RULES_SNAPSHOT = json.dumps({
     "scan_seconds": SCAN_SECONDS, "opening_prediction_delay_seconds": OPENING_REVIEW_SECONDS,
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
+    "extreme_reversal_alert": {"enabled": EXTREME_REVERSAL_ALERTS_ENABLED, "start_probability": str(EXTREME_REVERSAL_START_PROBABILITY), "minimum_pullback": str(EXTREME_REVERSAL_MIN_RETRACE), "minimum_current_favorite": str(EXTREME_REVERSAL_MIN_CURRENT_FAVORITE), "lookback_seconds": EXTREME_REVERSAL_LOOKBACK_SECONDS, "owner_only": True, "series": [SERIES, ETH_SERIES]},
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
     "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project the likely opposite-side move from live momentum; possible or confirmed reversal status uses two consecutive Kalshi quotes. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
@@ -1641,6 +1649,94 @@ def kalshi_probability_target_signal(db, ticker, opened_at, now, close_at):
         "seconds_to_target": max(1, int(seconds_to_target)),
         "current_yes": current_mid,
     }
+
+
+def monitor_extreme_reversal(db, market, now, opened_at, close_at, yes_mid):
+    """Privately alert when a 90%+ BTC/ETH favorite starts a strong projected reversal."""
+    if not EXTREME_REVERSAL_ALERTS_ENABLED or opened_at is None or close_at is None:
+        return
+    ticker = market.get("ticker", "")
+    if not (ticker.startswith(SERIES + "-") or ticker.startswith(ETH_SERIES + "-")):
+        return
+    asset = "ETH" if ticker.startswith(ETH_SERIES + "-") else "BTC"
+    phase = "EXTREME_REVERSAL"
+    alert_key = (ticker, phase)
+    if alert_key in alerted_phases:
+        return
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_extreme_reversal_alerts
+        (ticker TEXT PRIMARY KEY, direction TEXT NOT NULL, sent_at REAL NOT NULL,
+         start_probability TEXT NOT NULL, current_probability TEXT NOT NULL,
+         projected_seconds INTEGER NOT NULL)""")
+    if db.execute("SELECT 1 FROM kalshi_extreme_reversal_alerts WHERE ticker=?",
+                  (ticker,)).fetchone():
+        alerted_phases.add(alert_key)
+        return
+
+    rows = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
+        WHERE ticker=? AND observed_at>=? AND observed_at<=?
+        ORDER BY observed_at""",
+        (ticker, max(opened_at, now-EXTREME_REVERSAL_LOOKBACK_SECONDS), now)).fetchall()
+    points = [(float(t), dec(value)) for t, value in rows if dec(value) is not None]
+    if (len(points) < EXTREME_REVERSAL_MIN_SAMPLES or now-points[-1][0] > 15
+            or points[-1][0]-points[0][0] < 15):
+        return
+
+    start_yes, current_yes = points[0][1], yes_mid
+    if start_yes >= EXTREME_REVERSAL_START_PROBABILITY:
+        original = "UP"
+    elif start_yes <= Decimal("1")-EXTREME_REVERSAL_START_PROBABILITY:
+        original = "DOWN"
+    else:
+        return
+    opposite = "DOWN" if original == "UP" else "UP"
+    start_favorite = probability_for_side(start_yes, original)
+    current_favorite = probability_for_side(current_yes, original)
+    if (start_favorite < EXTREME_REVERSAL_START_PROBABILITY
+            or current_favorite < EXTREME_REVERSAL_MIN_CURRENT_FAVORITE):
+        return
+
+    recent = points[-5:]
+    adverse_steps = sum(
+        (b[1] < a[1] if original == "UP" else b[1] > a[1])
+        for (_, a), (_, b) in zip(recent, recent[1:]))
+    pullback = start_favorite-current_favorite
+    if (adverse_steps < EXTREME_REVERSAL_MIN_AGAINST_STEPS
+            or pullback < EXTREME_REVERSAL_MIN_RETRACE):
+        return
+
+    elapsed = points[-1][0]-points[0][0]
+    quote_rate = (current_yes-start_yes)/Decimal(str(elapsed))
+    target_yes = Decimal("0.10") if opposite == "DOWN" else Decimal("0.90")
+    if quote_rate == 0:
+        return
+    seconds_to_opposite_90 = (target_yes-current_yes)/quote_rate
+    remaining = close_at-now
+    if seconds_to_opposite_90 <= 0 or seconds_to_opposite_90 > remaining:
+        return
+
+    eta = max(1, int(seconds_to_opposite_90))
+    current_down = Decimal("1")-current_yes
+    eta_label = f"{eta//60:02d}:{eta%60:02d}"
+    message = (
+        f"🚨 {asset} 15M · POSIBLE GIRO FUERTE {original} → {opposite}\n"
+        f"🧾 Contrato: {ticker}\n"
+        f"📊 Kalshi ahora: UP {current_yes:.0%} · DOWN {current_down:.0%}\n"
+        f"🎯 El lado {original} empezó en {start_favorite:.0%}; "
+        f"retroceso observado {pullback:.0%}.\n"
+        f"📉 Proyección de tendencia: posible {opposite} 90% en ~{eta_label}, "
+        f"antes del cierre.\n"
+        "Alerta privada y anticipada basada en la trayectoria reciente; "
+        "el giro puede no completarse."
+    )
+    if not notify(message, db=db):
+        return
+    db.execute("""INSERT OR IGNORE INTO kalshi_extreme_reversal_alerts
+        (ticker,direction,sent_at,start_probability,current_probability,projected_seconds)
+        VALUES (?,?,?,?,?,?)""",
+        (ticker, opposite, now, str(start_favorite), str(current_favorite), eta))
+    alerted_phases.add(alert_key)
+    log.info("Private extreme reversal alert sent: %s %s -> %s",
+             ticker, original, opposite)
 
 
 def ensure_kalshi_reversal_alert_events(db):
@@ -3754,6 +3850,8 @@ def scan(predictions_enabled=True):
             if predictions_enabled:
                 monitor_kalshi_reversal(db, market, now, opened, closes)
                 mid_contract_analysis_signal(db, market, now)
+                if q:
+                    monitor_extreme_reversal(db, market, now, opened, closes, q[2])
 
                 # The combo alert below remains on its existing independent schedule.
         if eth_payload is not None:
@@ -3771,6 +3869,8 @@ def scan(predictions_enabled=True):
                     sample(db, ticker, now, q[2])
                     journal_opening_quote(db, market, now, opened, closes)
                 open_eth.append(market)
+                if predictions_enabled and q:
+                    monitor_extreme_reversal(db, market, now, opened, closes, q[2])
         for btc_market in open_btc:
             btc_close = ts(btc_market.get("close_time"))
             for eth_market in open_eth:
