@@ -3343,18 +3343,40 @@ def sync_dashboard(db, now, force=False):
     db.commit()
     try:
         payload = dashboard_snapshot(db, now)
+        max_payload_bytes = 256 * 1024
+        payload_bytes = json.dumps(
+            payload, ensure_ascii=True, separators=(",", ":")
+        ).encode("utf-8")
+        original_count = len(payload["signals"])
+        while len(payload_bytes) > max_payload_bytes and payload["signals"]:
+            remove_count = max(1, len(payload["signals"]) // 4)
+            del payload["signals"][-remove_count:]
+            payload_bytes = json.dumps(
+                payload, ensure_ascii=True, separators=(",", ":")
+            ).encode("utf-8")
+        if len(payload_bytes) > max_payload_bytes:
+            log.error(
+                "Prediction panel metadata exceeds the %d-byte sync limit",
+                max_payload_bytes,
+            )
+            return
+        omitted_count = original_count - len(payload["signals"])
         response = http.post(
-            PANEL_URL + "/api/sync", json=payload,
+            PANEL_URL + "/api/sync", data=payload_bytes,
             headers={
                 "Authorization": "Bearer " + PANEL_SECRET,
                 "OAI-Sites-Authorization": "Bearer " + PANEL_SITES_AUTH,
+                "Content-Type": "application/json",
             },
             timeout=15,
         )
         if response.status_code < 200 or response.status_code >= 300:
             log.warning("Prediction panel sync returned HTTP %s", response.status_code)
             return
-        log.info("Prediction panel sync completed: %d records", len(payload["signals"]))
+        log.info(
+            "Prediction panel sync completed: %d records, %d older records omitted, %d bytes",
+            len(payload["signals"]), omitted_count, len(payload_bytes),
+        )
     except (requests.RequestException, ValueError, sqlite3.Error):
         log.exception("Prediction panel sync failed")
 
