@@ -1710,7 +1710,7 @@ def monitor_extreme_reversal(db, market, now, opened_at, close_at, yes_mid):
 
     recent = points[-5:]
     adverse_steps = sum(
-        (b[1] < a[1] if original == "UP" else b[1] > a[1])
+        (b < a if original == "UP" else b > a)
         for (_, a), (_, b) in zip(recent, recent[1:]))
     pullback = start_favorite-current_favorite
     if (adverse_steps < EXTREME_REVERSAL_MIN_AGAINST_STEPS
