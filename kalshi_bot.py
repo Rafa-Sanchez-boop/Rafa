@@ -33,7 +33,7 @@ EXTREME_REVERSAL_ALERTS_ENABLED = True
 EXTREME_REVERSAL_START_PROBABILITY = Decimal("0.90")
 EXTREME_REVERSAL_MIN_RETRACE = Decimal("0.03")
 EXTREME_REVERSAL_MIN_CURRENT_FAVORITE = Decimal("0.70")
-EXTREME_REVERSAL_LOOKBACK_SECONDS = 30
+EXTREME_REVERSAL_LOOKBACK_SECONDS = 60
 EXTREME_REVERSAL_MIN_SAMPLES = 4
 EXTREME_REVERSAL_MIN_AGAINST_STEPS = 3
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
@@ -1677,17 +1677,30 @@ def monitor_extreme_reversal(db, market, now, opened_at, close_at, yes_mid):
         ORDER BY observed_at""",
         (ticker, max(opened_at, now-EXTREME_REVERSAL_LOOKBACK_SECONDS), now)).fetchall()
     points = [(float(t), dec(value)) for t, value in rows if dec(value) is not None]
-    if (len(points) < EXTREME_REVERSAL_MIN_SAMPLES or now-points[-1][0] > 15
+    if not points or now-points[-1][0] > 15:
+        return
+
+    def extreme_side(value):
+        if value >= EXTREME_REVERSAL_START_PROBABILITY:
+            return "UP"
+        if value <= Decimal("1")-EXTREME_REVERSAL_START_PROBABILITY:
+            return "DOWN"
+        return None
+
+    entries = [
+        (index, side) for index, (_, value) in enumerate(points)
+        if (side := extreme_side(value)) is not None
+        and (index == 0 or extreme_side(points[index-1][1]) != side)
+    ]
+    if not entries:
+        return
+    start_index, original = entries[-1]
+    points = points[start_index:]
+    if (len(points) < EXTREME_REVERSAL_MIN_SAMPLES
             or points[-1][0]-points[0][0] < 15):
         return
 
     start_yes, current_yes = points[0][1], yes_mid
-    if start_yes >= EXTREME_REVERSAL_START_PROBABILITY:
-        original = "UP"
-    elif start_yes <= Decimal("1")-EXTREME_REVERSAL_START_PROBABILITY:
-        original = "DOWN"
-    else:
-        return
     opposite = "DOWN" if original == "UP" else "UP"
     start_favorite = probability_for_side(start_yes, original)
     current_favorite = probability_for_side(current_yes, original)
