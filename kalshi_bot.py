@@ -36,6 +36,11 @@ EXTREME_REVERSAL_MIN_CURRENT_FAVORITE = Decimal("0.70")
 EXTREME_REVERSAL_LOOKBACK_SECONDS = 60
 EXTREME_REVERSAL_MIN_SAMPLES = 4
 EXTREME_REVERSAL_MIN_AGAINST_STEPS = 3
+OWNER_OPERATION_MIN_SCORE = 0.55
+OWNER_OPERATION_MIN_ACCURACY = 0.80
+OWNER_OPERATION_MIN_SAMPLES = 30
+OWNER_OPERATION_MIN_EDGE = Decimal("0.10")
+OWNER_OPERATION_MAX_CROSSINGS = 2
 COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
 COMBO_BTC_DIRECTION_TRIAL_ENABLED = False
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
@@ -63,6 +68,7 @@ RULES_SNAPSHOT = json.dumps({
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "extreme_reversal_alert": {"enabled": EXTREME_REVERSAL_ALERTS_ENABLED, "start_probability": str(EXTREME_REVERSAL_START_PROBABILITY), "minimum_pullback": str(EXTREME_REVERSAL_MIN_RETRACE), "minimum_current_favorite": str(EXTREME_REVERSAL_MIN_CURRENT_FAVORITE), "lookback_seconds": EXTREME_REVERSAL_LOOKBACK_SECONDS, "owner_only": True, "series": [SERIES, ETH_SERIES]},
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
+    "owner_operation_recommendation": {"enabled": True, "phase": "MID_5M", "min_score": OWNER_OPERATION_MIN_SCORE, "min_direction_accuracy": OWNER_OPERATION_MIN_ACCURACY, "min_samples": OWNER_OPERATION_MIN_SAMPLES, "min_price_edge_before_fees": str(OWNER_OPERATION_MIN_EDGE), "max_zero_crossings": OWNER_OPERATION_MAX_CROSSINGS, "recipient": "owner_only", "automatic_orders": False},
     "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project the likely opposite-side move from live momentum; possible or confirmed reversal status uses two consecutive Kalshi quotes. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
@@ -476,6 +482,12 @@ def db_open():
                 issued_at REAL, close_at REAL, start_price TEXT,
                 target_price TEXT, actual_price TEXT, evaluated_at REAL,
                 status TEXT NOT NULL, source TEXT NOT NULL, note TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS owner_operation_recommendations
+               (ticker TEXT PRIMARY KEY, issued_at REAL NOT NULL,
+                direction TEXT NOT NULL, entry_price TEXT NOT NULL,
+                max_entry_price TEXT NOT NULL, historical_accuracy REAL NOT NULL,
+                sample_count INTEGER NOT NULL, actual_direction TEXT,
+                correct INTEGER, settled_at REAL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS adaptive_models
                (name TEXT PRIMARY KEY, model_json TEXT NOT NULL,
                 trained_at REAL NOT NULL, samples INTEGER NOT NULL,
@@ -2342,6 +2354,64 @@ def mid_contract_analysis_accuracy(db, direction):
     return (sum(bool(row[0]) for row in rows)/count if count else None, count)
 
 
+def maybe_send_owner_operation(db, market, now, direction, score, mid, bid, ask,
+                                accuracy, accuracy_count, crossings, above_share,
+                                one_minute_change):
+    """Send one owner-only entry setup, gated by phase accuracy and price edge."""
+    ticker = market.get("ticker", "")
+    if not ticker or db.execute(
+            "SELECT 1 FROM owner_operation_recommendations WHERE ticker=?",
+            (ticker,)).fetchone():
+        return
+    if accuracy is None or accuracy_count < OWNER_OPERATION_MIN_SAMPLES:
+        return
+    if accuracy < OWNER_OPERATION_MIN_ACCURACY or abs(score) < OWNER_OPERATION_MIN_SCORE:
+        return
+
+    entry_price = ask if direction == "UP" else Decimal(1)-bid
+    max_entry_price = Decimal(str(accuracy))-OWNER_OPERATION_MIN_EDGE
+    side_probability = mid if direction == "UP" else Decimal(1)-mid
+    path_aligned = (above_share >= 0.65 if direction == "UP"
+                    else above_share <= 0.35)
+    minute_aligned = (one_minute_change > 0 if direction == "UP"
+                      else one_minute_change < 0)
+    market_favorite_aligned = (mid >= Decimal("0.50") if direction == "UP"
+                               else mid <= Decimal("0.50"))
+    if (not path_aligned or not minute_aligned or not market_favorite_aligned
+            or side_probability < Decimal("0.55")
+            or crossings > OWNER_OPERATION_MAX_CROSSINGS
+            or entry_price > max_entry_price):
+        return
+
+    close_at = ts(market.get("close_time"))
+    remaining = max(0, int((close_at-now)/60)) if close_at else 0
+    side = "YES" if direction == "UP" else "NO"
+    message = (
+        f"📥 BTC 15M · OPERACIÓN PROPUESTA: ENTRAR {direction} ({side})\n"
+        f"🧾 Contrato: {ticker}\n"
+        f"💵 Precio actual: USD {entry_price:.2f} por contrato · "
+        f"tope de compra: USD {max_entry_price:.2f}\n"
+        f"📊 Historial de señales al minuto 5 para {direction}: "
+        f"{accuracy:.0%} ({accuracy_count} señales resueltas).\n"
+        f"🧭 Razones: puntuación {score:+.2f}; Kalshi favorece {direction} "
+        f"({side_probability:.0%}); trayectoria sostenida en "
+        f"{above_share:.0%} de las cotizaciones; último minuto alineado.\n"
+        f"⏱ Tiempo restante: {remaining} min.\n"
+        "Margen mínimo usado: 10 puntos frente al precio, antes de comisiones. "
+        "Si supera el tope, no entrar. Aviso manual: el bot no coloca órdenes."
+    )
+    if not notify(message, db=db):
+        return
+    db.execute("""INSERT OR IGNORE INTO owner_operation_recommendations
+        (ticker,issued_at,direction,entry_price,max_entry_price,
+         historical_accuracy,sample_count)
+        VALUES (?,?,?,?,?,?,?)""",
+        (ticker, now, direction, str(entry_price), str(max_entry_price),
+         accuracy, accuracy_count))
+    log.info("Owner-only operation recommendation sent: %s %s at %s; score=%.3f n=%d",
+             ticker, direction, entry_price, score, accuracy_count)
+
+
 def mid_contract_analysis_signal(db, market, now):
     """Send one owner-only closing-direction analysis after five minutes."""
     ticker = market.get("ticker", "")
@@ -2362,7 +2432,7 @@ def mid_contract_analysis_signal(db, market, now):
     q = quote(market)
     if q is None:
         return
-    _, _, mid = q
+    bid, ask, mid = q
     points = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples
         WHERE ticker=? AND observed_at>=? AND observed_at<=?
         ORDER BY observed_at""", (ticker, opened_at, now)).fetchall()
@@ -2471,6 +2541,9 @@ def mid_contract_analysis_signal(db, market, now):
          RULES_SNAPSHOT, None))
     log.info("Minute-five BTC closing analysis sent: %s %s score=%.3f",
              ticker, direction, score)
+    maybe_send_owner_operation(
+        db, market, now, direction, score, mid, bid, ask, accuracy,
+        accuracy_count, crossings, above_share, one_minute_change)
 
 
 def signal(db, m, now, phase, kraken_direction=None):
@@ -3127,6 +3200,27 @@ def check_results(db, now):
             continue
         db.execute("INSERT OR IGNORE INTO kalshi_only_results VALUES (?,?,?)",
                    (ticker, result, now))
+        actual_direction = "UP" if result == "yes" else "DOWN"
+        operation = db.execute("""SELECT direction,entry_price FROM
+            owner_operation_recommendations
+            WHERE ticker=? AND actual_direction IS NULL""", (ticker,)).fetchone()
+        if operation:
+            operation_direction, operation_entry = operation
+            operation_correct = int(operation_direction == actual_direction)
+            db.execute("""UPDATE owner_operation_recommendations
+                SET actual_direction=?,correct=?,settled_at=? WHERE ticker=?""",
+                (actual_direction, operation_correct, now, ticker))
+            prior = db.execute("""SELECT correct FROM owner_operation_recommendations
+                WHERE correct IS NOT NULL ORDER BY settled_at DESC LIMIT 100""").fetchall()
+            wins = sum(int(row[0]) for row in prior)
+            total = len(prior)
+            notify(
+                f"🏁 BTC · RESULTADO DE OPERACIÓN PROPUESTA\\n"
+                f"🧾 {ticker} · entrada {operation_direction} a USD {operation_entry}\\n"
+                f"📍 Resultado oficial: {actual_direction} · "
+                f"{'✅ acertó' if operation_correct else '❌ falló'}\\n"
+                f"📊 Recomendaciones resueltas: {wins}/{total} ({wins/total:.0%}).",
+                db=db)
         market_close_at = ts(market.get("close_time"))
         target_events = db.execute("""SELECT direction,sent_at,close_at,event
             FROM kalshi_reversal_alert_events
