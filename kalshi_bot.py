@@ -3215,10 +3215,10 @@ def check_results(db, now):
             wins = sum(int(row[0]) for row in prior)
             total = len(prior)
             notify(
-                f"🏁 BTC · RESULTADO DE OPERACIÓN PROPUESTA\\n"
-                f"🧾 {ticker} · entrada {operation_direction} a USD {operation_entry}\\n"
+                f"🏁 BTC · RESULTADO DE OPERACIÓN PROPUESTA\n"
+                f"🧾 {ticker} · entrada {operation_direction} a USD {operation_entry}\n"
                 f"📍 Resultado oficial: {actual_direction} · "
-                f"{'✅ acertó' if operation_correct else '❌ falló'}\\n"
+                f"{'✅ acertó' if operation_correct else '❌ falló'}\n"
                 f"📊 Recomendaciones resueltas: {wins}/{total} ({wins/total:.0%}).",
                 db=db)
         market_close_at = ts(market.get("close_time"))
