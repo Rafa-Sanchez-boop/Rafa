@@ -27,6 +27,10 @@ TEXT_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6.2-astra").strip()
 IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-2").strip()
 VOICE_MODEL = os.environ.get("OPENAI_VOICE_MODEL", "gpt-4o-mini-tts").strip()
 VOICE = os.environ.get("OPENAI_VOICE", "coral").strip()
+RUNPOD_API_KEY = os.environ.get("RUNPOD_API_KEY", "").strip()
+RUNPOD_ENDPOINT_ID = os.environ.get("RUNPOD_ENDPOINT_ID", "").strip()
+RUNPOD_API_ROOT = "https://api.runpod.ai/v2/" + RUNPOD_ENDPOINT_ID
+RUNPOD_MAX_SECONDS = max(300, min(1200, int(os.environ.get("RUNPOD_MAX_SECONDS", "1200"))))
 ALLOWED_USERS = {
     int(value.strip())
     for value in os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "").split(",")
@@ -97,8 +101,9 @@ def model_json(idea: str) -> dict:
 Debe tener {MAX_SCENES} escenas y durar entre 35 y 55 segundos al narrarla. Escribe entre 95 y 125 palabras de narración, con gancho en la primera frase y un cierre que invite a comentar.
 No uses personajes protegidos de franquicias, historias copiadas, afirmaciones sobre hechos reales ni contenido gráfico.
 Devuelve SOLAMENTE JSON válido con esta forma:
-{{"title":"título corto","narration":"narración completa, sin etiquetas de escena","scenes":[{{"visual":"descripción visual en inglés para generar una imagen vertical, sin texto visible","caption":"subtítulo muy corto en español para esta escena"}}],"description":"descripción original para YouTube","hashtags":["#Shorts","#Historias"]}}
+{{"title":"título corto","narration":"narración completa, sin etiquetas de escena","scenes":[{{"visual":"descripción visual en inglés para generar una imagen vertical, sin texto visible","motion":"acción continua del personaje y movimiento de cámara en inglés","caption":"subtítulo muy corto en español para esta escena"}}],"description":"descripción original para YouTube","hashtags":["#Shorts","#Historias"]}}
 Todas las escenas deben mantener el mismo personaje. Incluye en cada visual la descripción estable del protagonista y estilo. No pongas palabras, letras ni marcas dentro de las imágenes.
+En motion describe movimiento visible y continuo del protagonista, objetos y cámara; no uses solo zoom o paneo. Las escenas deben conectarse como una sola historia.
 """
     response = OPENAI.responses.create(
         model=TEXT_MODEL,
@@ -119,6 +124,8 @@ Todas las escenas deben mantener el mismo personaje. Incluye en cada visual la d
     if not narration or not isinstance(scenes, list) or len(scenes) < 3:
         raise RuntimeError("La historia llegó incompleta. Intenta con otra idea.")
     data["scenes"] = scenes[:MAX_SCENES]
+    for scene in data["scenes"]:
+        scene["motion"] = str(scene.get("motion", "")).strip() or "The character performs the story action continuously; natural body and object motion, subtle expressive gestures, smooth cinematic camera movement."
     return data
 
 
@@ -138,7 +145,6 @@ def generate_image(prompt: str, target: Path) -> None:
         raise RuntimeError("El generador de imágenes no devolvió una imagen.")
     target.write_bytes(base64.b64decode(encoded))
     del result, encoded
-
 
 
 def generate_voice(narration: str, target: Path) -> None:
@@ -194,19 +200,129 @@ def audio_duration(path: Path) -> float:
     return float(result.stdout.strip())
 
 
+def runpod_call(method: str, path: str, payload: dict | None = None, timeout: int = 45) -> dict:
+    if not RUNPOD_API_KEY or not RUNPOD_ENDPOINT_ID:
+        raise RuntimeError(
+            "La animación por GPU todavía no está conectada. Configura RUNPOD_API_KEY y "
+            "RUNPOD_ENDPOINT_ID en Render; no enviaré un montaje de imágenes fijas como si fuera video animado."
+        )
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        RUNPOD_API_ROOT + path,
+        data=body,
+        headers={"Authorization": f"Bearer {RUNPOD_API_KEY}", "Content-Type": "application/json"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        if exc.code == 401:
+            raise RuntimeError("RunPod rechazó la clave API. Revisa RUNPOD_API_KEY en Render.") from None
+        if exc.code == 404:
+            raise RuntimeError("RunPod no encontró el endpoint. Revisa RUNPOD_ENDPOINT_ID en Render.") from None
+        raise RuntimeError(f"RunPod respondió HTTP {exc.code}: {detail}") from None
+    if not isinstance(result, dict):
+        raise RuntimeError("RunPod devolvió una respuesta inválida.")
+    return result
+
+
+def image_payload(path: Path) -> str:
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+        image.thumbnail((512, 896), Image.Resampling.LANCZOS)
+        from io import BytesIO
+        buffer = BytesIO()
+        image.save(buffer, format="JPEG", quality=82, optimize=True)
+        return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def animate_scenes(data: dict, scene_files: list[Path], duration: float, target: Path) -> None:
+    scene_items = []
+    for scene, image_path in zip(data["scenes"], scene_files):
+        scene_items.append({
+            "image_base64": image_payload(image_path),
+            "visual": str(scene.get("visual", ""))[:700],
+            "motion": str(scene.get("motion", ""))[:700],
+        })
+    prompt_lines = [
+        "Create a continuous, polished, family-friendly 9:16 animated story. Preserve the same character design, colors, clothing, and setting from the supplied story frames.",
+        "Show visible character and object motion, expressive gestures, and smooth camera movement throughout; do not make a slideshow or add text, captions, logos, or borders.",
+    ]
+    for index, scene in enumerate(data["scenes"], 1):
+        prompt_lines.append(f"Scene {index}: {str(scene.get('visual', ''))[:500]}. Action and camera: {str(scene.get('motion', ''))[:500]}.")
+    payload = {
+        "input": {
+            "prompt": "\n".join(prompt_lines),
+            "duration_seconds": round(duration, 2),
+            "width": 720,
+            "height": 1280,
+            "fps": 24,
+            "scenes": scene_items,
+        },
+        "policy": {"executionTimeout": RUNPOD_MAX_SECONDS * 1000, "ttl": RUNPOD_MAX_SECONDS * 1000 + 600000},
+    }
+    job = runpod_call("POST", "/run", payload, timeout=60)
+    job_id = str(job.get("id", ""))
+    if not job_id:
+        raise RuntimeError("RunPod no devolvió el identificador del trabajo.")
+    deadline = time.monotonic() + RUNPOD_MAX_SECONDS + 300
+    interval = 2
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        result = runpod_call("GET", f"/status/{job_id}", timeout=45)
+        status = str(result.get("status", "")).upper()
+        if status == "COMPLETED":
+            output = result.get("output") or {}
+            encoded = output.get("video_base64") if isinstance(output, dict) else None
+            if not encoded:
+                raise RuntimeError("El worker GPU terminó, pero no devolvió el video MP4.")
+            try:
+                target.write_bytes(base64.b64decode(encoded, validate=True))
+            except Exception:
+                raise RuntimeError("El video que devolvió el worker GPU estaba incompleto.") from None
+            if not target.exists() or target.stat().st_size < 100_000:
+                raise RuntimeError("El video MP4 devuelto está vacío o incompleto.")
+            return
+        if status in {"FAILED", "CANCELLED", "TIMED_OUT"}:
+            detail = result.get("error") or (result.get("output") or {}).get("error") or status
+            raise RuntimeError(f"Falló la animación en GPU: {str(detail)[:350]}")
+        interval = min(interval * 2, 20)
+    raise RuntimeError("La animación en GPU excedió el tiempo máximo. Revisa el estado del endpoint en RunPod.")
+
+
+def subtitles_file(data: dict, duration: float, target: Path) -> None:
+    scenes = data["scenes"]
+    weights = [max(1, len(str(scene.get("caption", "")).split())) for scene in scenes]
+    total = sum(weights)
+    elapsed = 0.0
+    blocks = []
+    for index, (scene, weight) in enumerate(zip(scenes, weights), 1):
+        end = duration if index == len(scenes) else elapsed + duration * weight / total
+        def stamp(seconds: float) -> str:
+            ms = round(seconds * 1000)
+            hours, ms = divmod(ms, 3_600_000)
+            minutes, ms = divmod(ms, 60_000)
+            secs, ms = divmod(ms, 1000)
+            return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+        caption = str(scene.get("caption", "")).strip().replace("-->", "→")
+        blocks.append(f"{index}\n{stamp(elapsed)} --> {stamp(end)}\n{caption}\n")
+        elapsed = end
+    target.write_text("\n".join(blocks), encoding="utf-8")
+
+
 def create_mp4(data: dict, folder: Path) -> Path:
     scenes = data["scenes"]
     narration = data["narration"]
     voice = folder / "narration.mp3"
     generate_voice(narration, voice)
 
-    annotated: list[Path] = []
+    raw_images: list[Path] = []
     for index, scene in enumerate(scenes, 1):
         raw = folder / f"scene_{index}.png"
-        frame = folder / f"frame_{index:02d}.jpg"
         generate_image(str(scene.get("visual", "")), raw)
-        caption_frame(raw, frame, str(scene.get("caption", "")))
-        annotated.append(frame)
+        raw_images.append(raw)
         gc.collect()
 
     duration = audio_duration(voice)
@@ -215,23 +331,18 @@ def create_mp4(data: dict, folder: Path) -> Path:
             f"La narración salió de {duration:.1f} segundos. No enviaré un clip incompleto; "
             "vuelve a intentarlo para obtener una narración de entre 35 y 55 segundos."
         )
-    weights = [max(1, len(str(scene.get("caption", "")).split())) for scene in scenes]
-    total_weight = sum(weights)
-    concat_file = folder / "frames.txt"
-    with concat_file.open("w", encoding="utf-8") as handle:
-        for frame, weight in zip(annotated, weights):
-            seconds = duration * weight / total_weight
-            handle.write(f"file '{frame.as_posix()}'\n")
-            handle.write(f"duration {seconds:.3f}\n")
-        handle.write(f"file '{annotated[-1].as_posix()}'\n")
-
+    logging.info("Scene stills are ready; starting GPU animation job.")
+    animated = folder / "animated.mp4"
+    animate_scenes(data, raw_images, duration, animated)
+    subtitles = folder / "captions.srt"
+    subtitles_file(data, duration, subtitles)
     output = folder / "short.mp4"
+    subtitle_path = subtitles.as_posix().replace(":", r"\:").replace("'", r"\'")
     subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-         "-f", "concat", "-safe", "0", "-i", str(concat_file), "-i", str(voice),
-         "-vf", "fps=24,format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
-         "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-t", f"{duration:.3f}",
-         "-shortest", "-movflags", "+faststart", str(output)],
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(animated), "-i", str(voice),
+         "-vf", f"scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=24,subtitles='{subtitle_path}':force_style='FontName=DejaVu Sans,FontSize=20,Outline=2,Shadow=1,Alignment=2,MarginV=140',format=yuv420p",
+         "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "25", "-c:a", "aac", "-b:a", "128k",
+         "-t", f"{duration:.3f}", "-shortest", "-movflags", "+faststart", str(output)],
         check=True, timeout=300
     )
     rendered_duration = audio_duration(output)
@@ -269,6 +380,11 @@ def build_short(chat_id: int, user_id: int, idea: str) -> None:
         return
     BUSY_USERS.add(user_id)
     try:
+        if not RUNPOD_API_KEY or not RUNPOD_ENDPOINT_ID:
+            raise RuntimeError(
+                "Falta conectar la GPU de RunPod (RUNPOD_API_KEY y RUNPOD_ENDPOINT_ID en Render). "
+                "No te enviaré una presentación de imágenes fijas como si fuera un Short animado."
+            )
         send_text(chat_id, "Estoy creando la historia, las escenas, la voz y el Short. Puede tardar unos minutos.")
         data = model_json(idea)
         with tempfile.TemporaryDirectory(prefix="tg_short_") as temp:
@@ -278,7 +394,7 @@ def build_short(chat_id: int, user_id: int, idea: str) -> None:
                 raise RuntimeError("El video quedó demasiado pesado para enviarlo por Telegram.")
             title = str(data.get("title", "Short original"))[:180]
             seconds = audio_duration(video)
-            send_file(chat_id, video, "sendVideo", f"{title}\nVideo vertical de {seconds:.0f} segundos, listo para revisar y subir a YouTube.")
+            send_file(chat_id, video, "sendVideo", f"{title}\nShort vertical animado de {seconds:.0f} segundos, con movimiento, narración y subtítulos. Revísalo antes de subirlo a YouTube.")
             metadata = folder / "youtube_metadata.txt"
             metadata_file(data, metadata)
             send_file(chat_id, metadata, "sendDocument", "Título, descripción, hashtags y guion para YouTube.")
@@ -294,7 +410,7 @@ def help_text() -> str:
     return (
         "🎬 Creador de historietas para YouTube Shorts\n\n"
         "Toca /crear y dime el tema, por ejemplo: una historia de suspenso sobre un mensaje misterioso.\n"
-        "Te devuelve el MP4 vertical con imágenes, narración y subtítulos, más un archivo con título, descripción y hashtags.\n\n"
+        "Te devuelve el MP4 vertical con escenas animadas por GPU, narración y subtítulos, más un archivo con título, descripción y hashtags.\n\n"
         "/crear — empezar un video\n"
         "/ideas — sugerir temas originales\n"
         "/ayuda — ver estas instrucciones\n\n"
