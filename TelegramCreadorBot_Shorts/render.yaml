@@ -1,0 +1,23 @@
+services:
+  - type: worker
+    name: telegram-story-shorts
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ALLOWED_USER_IDS
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-6.2-astra
+      - key: OPENAI_IMAGE_MODEL
+        value: gpt-image-2
+      - key: OPENAI_VOICE_MODEL
+        value: gpt-4o-mini-tts
+      - key: OPENAI_VOICE
+        value: coral
+      - key: MAX_SCENES
+        value: "5"
