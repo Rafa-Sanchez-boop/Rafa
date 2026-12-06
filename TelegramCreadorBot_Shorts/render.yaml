@@ -2,6 +2,7 @@ services:
   - type: worker
     name: telegram-story-shorts
     runtime: docker
+    plan: 0.5c-512mb
     rootDir: TelegramCreadorBot_Shorts
     dockerfilePath: ./Dockerfile
     dockerContext: .
