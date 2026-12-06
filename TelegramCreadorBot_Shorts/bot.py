@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import logging
 import os
@@ -136,6 +137,8 @@ def generate_image(prompt: str, target: Path) -> None:
     if not encoded:
         raise RuntimeError("El generador de imágenes no devolvió una imagen.")
     target.write_bytes(base64.b64decode(encoded))
+    del result, encoded
+
 
 
 def generate_voice(narration: str, target: Path) -> None:
@@ -158,8 +161,9 @@ def font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 
 def caption_frame(source: Path, target: Path, caption: str) -> None:
-    image = Image.open(source).convert("RGB")
-    width, height = 1080, 1920
+    with Image.open(source) as opened:
+        image = opened.convert("RGB")
+    width, height = 720, 1280
     ratio = max(width / image.width, height / image.height)
     resized = image.resize((int(image.width * ratio), int(image.height * ratio)), Image.Resampling.LANCZOS)
     left = (resized.width - width) // 2
@@ -167,9 +171,9 @@ def caption_frame(source: Path, target: Path, caption: str) -> None:
     frame = resized.crop((left, top, left + width, top + height)).convert("RGBA")
     overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    text_font = font(58)
-    lines = wrap(caption.strip(), width=28)[:3] or [""]
-    line_height = 76
+    text_font = font(40)
+    lines = wrap(caption.strip(), width=24)[:3] or [""]
+    line_height = 54
     box_height = len(lines) * line_height + 70
     y0 = height - box_height - 115
     draw.rounded_rectangle((48, y0, width - 48, y0 + box_height), radius=32, fill=(0, 0, 0, 190))
@@ -203,6 +207,7 @@ def create_mp4(data: dict, folder: Path) -> Path:
         generate_image(str(scene.get("visual", "")), raw)
         caption_frame(raw, frame, str(scene.get("caption", "")))
         annotated.append(frame)
+        gc.collect()
 
     duration = audio_duration(voice)
     if not 35 <= duration <= 55:
@@ -224,7 +229,7 @@ def create_mp4(data: dict, folder: Path) -> Path:
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
          "-f", "concat", "-safe", "0", "-i", str(concat_file), "-i", str(voice),
-         "-vf", "fps=30,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+         "-vf", "fps=24,format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
          "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-t", f"{duration:.3f}",
          "-shortest", "-movflags", "+faststart", str(output)],
         check=True, timeout=300
@@ -330,7 +335,12 @@ def handle_message(message: dict) -> None:
 
 
 def main() -> None:
-    offset = None
+    # Discard stale Telegram messages left queued after an OOM restart.
+    pending = telegram("getUpdates", {"offset": -1, "timeout": 0, "allowed_updates": ["message"]}, timeout=10)
+    updates = pending.get("result", [])
+    offset = updates[-1]["update_id"] + 1 if updates else None
+    if updates:
+        logging.info("Skipped stale queued Telegram updates at startup after worker restart.")
     logging.info("Telegram Shorts creator starting; text model=%s image model=%s", TEXT_MODEL, IMAGE_MODEL)
     while True:
         try:
