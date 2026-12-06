@@ -13,6 +13,12 @@ services:
         sync: false
       - key: OPENAI_API_KEY
         sync: false
+      - key: RUNPOD_API_KEY
+        sync: false
+      - key: RUNPOD_ENDPOINT_ID
+        sync: false
+      - key: RUNPOD_MAX_SECONDS
+        value: "1200"
       - key: OPENAI_MODEL
         value: gpt-6.2-astra
       - key: OPENAI_IMAGE_MODEL
