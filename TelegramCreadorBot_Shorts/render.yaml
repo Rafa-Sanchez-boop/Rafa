@@ -2,6 +2,7 @@ services:
   - type: worker
     name: telegram-story-shorts
     runtime: docker
+    rootDir: TelegramCreadorBot_Shorts
     dockerfilePath: ./Dockerfile
     dockerContext: .
     envVars:
