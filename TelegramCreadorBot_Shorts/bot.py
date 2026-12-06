@@ -93,7 +93,7 @@ def send_file(chat_id: int, path: Path, method: str, caption: str = "") -> None:
 def model_json(idea: str) -> dict:
     assert OPENAI is not None
     instruction = f"""Escribe una historieta breve, original y apta para Shorts, en español natural.
-Debe tener {MAX_SCENES} escenas. Duración objetivo 35 a 55 segundos, con gancho en la primera frase y un cierre que invite a comentar.
+Debe tener {MAX_SCENES} escenas y durar entre 35 y 55 segundos al narrarla. Escribe entre 95 y 125 palabras de narración, con gancho en la primera frase y un cierre que invite a comentar.
 No uses personajes protegidos de franquicias, historias copiadas, afirmaciones sobre hechos reales ni contenido gráfico.
 Devuelve SOLAMENTE JSON válido con esta forma:
 {{"title":"título corto","narration":"narración completa, sin etiquetas de escena","scenes":[{{"visual":"descripción visual en inglés para generar una imagen vertical, sin texto visible","caption":"subtítulo muy corto en español para esta escena"}}],"description":"descripción original para YouTube","hashtags":["#Shorts","#Historias"]}}
@@ -144,7 +144,7 @@ def generate_voice(narration: str, target: Path) -> None:
         model=VOICE_MODEL,
         voice=VOICE,
         input=narration[:4000],
-        instructions="Narra en español latino con voz clara, natural y expresiva. Ritmo ágil, como una historieta de suspenso para Shorts.",
+        instructions="Narra en español latino con voz clara, natural y expresiva, a ritmo moderado y con pausas breves. La narración debe durar entre 35 y 55 segundos.",
         response_format="mp3",
     )
     result.stream_to_file(str(target))
@@ -205,6 +205,11 @@ def create_mp4(data: dict, folder: Path) -> Path:
         annotated.append(frame)
 
     duration = audio_duration(voice)
+    if not 35 <= duration <= 55:
+        raise RuntimeError(
+            f"La narración salió de {duration:.1f} segundos. No enviaré un clip incompleto; "
+            "vuelve a intentarlo para obtener una narración de entre 35 y 55 segundos."
+        )
     weights = [max(1, len(str(scene.get("caption", "")).split())) for scene in scenes]
     total_weight = sum(weights)
     concat_file = folder / "frames.txt"
@@ -219,10 +224,17 @@ def create_mp4(data: dict, folder: Path) -> Path:
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
          "-f", "concat", "-safe", "0", "-i", str(concat_file), "-i", str(voice),
-         "-vf", "zoompan=z='min(zoom+0.00035,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
-         "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output)],
+         "-vf", "fps=30,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "25", "-c:a", "aac", "-b:a", "128k", "-t", f"{duration:.3f}",
+         "-shortest", "-movflags", "+faststart", str(output)],
         check=True, timeout=300
     )
+    rendered_duration = audio_duration(output)
+    if rendered_duration < duration - 1.0:
+        raise RuntimeError(
+            f"El montaje quedó en {rendered_duration:.1f} segundos aunque la narración dura "
+            f"{duration:.1f}. No enviaré el video incompleto; revisa FFmpeg."
+        )
     return output
 
 
@@ -260,7 +272,8 @@ def build_short(chat_id: int, user_id: int, idea: str) -> None:
             if video.stat().st_size > 49 * 1024 * 1024:
                 raise RuntimeError("El video quedó demasiado pesado para enviarlo por Telegram.")
             title = str(data.get("title", "Short original"))[:180]
-            send_file(chat_id, video, "sendVideo", f"{title}\nVideo vertical listo para revisar y subir a YouTube.")
+            seconds = audio_duration(video)
+        send_file(chat_id, video, "sendVideo", f"{title}\nVideo vertical de {seconds:.0f} segundos, listo para revisar y subir a YouTube.")
             metadata = folder / "youtube_metadata.txt"
             metadata_file(data, metadata)
             send_file(chat_id, metadata, "sendDocument", "Título, descripción, hashtags y guion para YouTube.")
