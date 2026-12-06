@@ -57,4 +57,6 @@ Para correr localmente: instala Python 3.11+, FFmpeg y las fuentes DejaVu; insta
 
 Cada video usa generación de texto, varias imágenes y una narración de API; el costo depende de los modelos, resolución y duración. OpenAI API se factura aparte de ChatGPT. Telegram limita actualmente los videos enviados por bots a 50 MB; el bot avisa si un MP4 excede ese límite.
 
+El Blueprint usa el worker más pequeño de Render (`0.5c-512mb`), actualmente listado a $7 al mes. La generación con OpenAI genera cargos adicionales según el uso. No apliques el Blueprint si no aceptas esos costos.
+
 El servicio no procesa a más de un video a la vez por usuario. Los archivos temporales se borran cuando se termina de enviar el video.
