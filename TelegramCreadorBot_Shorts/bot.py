@@ -273,7 +273,7 @@ def build_short(chat_id: int, user_id: int, idea: str) -> None:
                 raise RuntimeError("El video quedó demasiado pesado para enviarlo por Telegram.")
             title = str(data.get("title", "Short original"))[:180]
             seconds = audio_duration(video)
-        send_file(chat_id, video, "sendVideo", f"{title}\nVideo vertical de {seconds:.0f} segundos, listo para revisar y subir a YouTube.")
+            send_file(chat_id, video, "sendVideo", f"{title}\nVideo vertical de {seconds:.0f} segundos, listo para revisar y subir a YouTube.")
             metadata = folder / "youtube_metadata.txt"
             metadata_file(data, metadata)
             send_file(chat_id, metadata, "sendDocument", "Título, descripción, hashtags y guion para YouTube.")
