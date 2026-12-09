@@ -1422,9 +1422,16 @@ def subscriber_btc_usd_levels(direction, now, horizon_seconds):
 
 
 def subscriber_acceptance_line(db, combo=False):
-    """Count previously settled correct subscriber predictions by direction."""
+    """Show settled prediction accuracy as percentages, split by direction."""
+    def pct(hits, total):
+        return f"{hits/total:.0%} ({hits}/{total})" if total else "sin datos"
+
     if combo:
-        counts = {"UP": 0, "DOWN": 0, "MIXTO": 0}
+        stats = {
+            "UP": {"hits": 0, "total": 0},
+            "DOWN": {"hits": 0, "total": 0},
+            "MIXTO": {"hits": 0, "total": 0},
+        }
         try:
             rows = db.execute("""SELECT c.btc_direction,c.eth_direction,b.result,e.result
                 FROM kalshi_combo_forecasts c
@@ -1435,13 +1442,23 @@ def subscriber_acceptance_line(db, combo=False):
             for btc_pred, eth_pred, btc_result, eth_result in rows:
                 btc_actual = "UP" if btc_result == "yes" else "DOWN"
                 eth_actual = "UP" if eth_result == "yes" else "DOWN"
+                bucket = ("UP" if btc_pred == "UP" and eth_pred == "UP" else
+                          "DOWN" if btc_pred == "DOWN" and eth_pred == "DOWN" else "MIXTO")
+                stats[bucket]["total"] += 1
                 if btc_pred == btc_actual and eth_pred == eth_actual:
-                    counts[btc_pred if btc_pred == eth_pred else "MIXTO"] += 1
+                    stats[bucket]["hits"] += 1
         except sqlite3.Error:
             log.exception("Could not calculate subscriber combo acceptance")
-        return f"Aciertos: UP {counts['UP']} · DOWN {counts['DOWN']} · MIXTO {counts['MIXTO']}"
+        return (
+            f"Aciertos combo: UP {pct(stats['UP']['hits'], stats['UP']['total'])} · "
+            f"DOWN {pct(stats['DOWN']['hits'], stats['DOWN']['total'])} · "
+            f"MIXTO {pct(stats['MIXTO']['hits'], stats['MIXTO']['total'])}"
+        )
 
-    counts = {"UP": 0, "DOWN": 0}
+    stats = {
+        "UP": {"hits": 0, "total": 0},
+        "DOWN": {"hits": 0, "total": 0},
+    }
     try:
         rows = db.execute("""SELECT predicted_direction,actual_direction
             FROM kalshi_prediction_feedback
@@ -1449,54 +1466,16 @@ def subscriber_acceptance_line(db, combo=False):
               AND predicted_direction IN ('UP','DOWN')
               AND actual_direction IN ('UP','DOWN')""").fetchall()
         for predicted, actual in rows:
+            stats[predicted]["total"] += 1
             if predicted == actual:
-                counts[predicted] += 1
+                stats[predicted]["hits"] += 1
     except sqlite3.Error:
         log.exception("Could not calculate subscriber prediction acceptance")
-    return f"Aciertos: UP {counts['UP']} · DOWN {counts['DOWN']}"
+    return (
+        f"Aciertos: UP {pct(stats['UP']['hits'], stats['UP']['total'])} · "
+        f"DOWN {pct(stats['DOWN']['hits'], stats['DOWN']['total'])}"
+    )
 
-
-def subscriber_signal_message(db, direction, entry_price=None, target_price=None,
-                              projected_price=None, seconds_remaining=None,
-                              phase_label=None, target_eta_seconds=None):
-    """Give subscribers the BTC/USD levels available in the owner forecast."""
-    title = subscriber_direction_label(direction)
-    if phase_label:
-        title += f" · {phase_label}"
-
-    lines = [title]
-    if entry_price is not None:
-        lines.append(
-            f"💰 Entrada orientativa BTC/USD: USD {entry_price:,.2f} "
-            "(referencia al enviar la alerta)"
-        )
-    else:
-        lines.append("💰 Entrada BTC/USD: precio de referencia no disponible.")
-
-    if target_price is not None:
-        lines.append(f"🎯 Objetivo inicial / salida orientativa: USD {target_price:,.2f}")
-    else:
-        lines.append("🎯 Objetivo de salida: proyección numérica no disponible.")
-
-    if projected_price is not None and projected_price != target_price:
-        lines.append(f"📍 Proyección aproximada al cierre: USD {projected_price:,.2f}")
-
-    if target_eta_seconds is not None:
-        eta = max(0, int(target_eta_seconds))
-        lines.append(f"⏱ Tiempo estimado hasta el objetivo: {eta//60:02d}:{eta%60:02d}")
-    if seconds_remaining is not None:
-        remaining = max(0, int(seconds_remaining))
-        lines.append(f"⌛ Tiempo restante del contrato: {remaining//60:02d}:{remaining%60:02d}")
-
-    lines.append(subscriber_acceptance_line(db))
-    lines.append("Precios estimados: confirma la cotización vigente; pueden cambiar.")
-    return "\n".join(lines)
-
-
-def subscriber_combo_message(db, btc_direction, eth_direction):
-    label = (f"COMBO · BTC {subscriber_direction_label(btc_direction)} · "
-             f"ETH {subscriber_direction_label(eth_direction)}")
-    return f"{label}\n{subscriber_acceptance_line(db, combo=True)}"
 
 
 def forecast_history_line(db, phase, direction):
@@ -1910,7 +1889,7 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
         f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'no disponible en esta alerta'}\n"
         f"⏱ Tiempo estimado hacia el 70%: {eta_label}\n"
         f"{subscriber_acceptance_line(db)}\n"
-        "La alerta hacia 70% corresponde a Kalshi; los precios de entrada y salida son BTC/USD estimados."
+
     )
     if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         event_count = db.execute("""SELECT COUNT(*) FROM kalshi_reversal_alert_events
