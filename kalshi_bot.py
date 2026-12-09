@@ -2805,16 +2805,21 @@ def signal(db, m, now, phase, kraken_direction=None):
                  phase, ticker, direction)
 
 def evaluate_btc_forecasts(db, now):
-    """Score forecast direction and whether its first target was touched before expiry."""
+    """Evaluate BTC price targets separately from the Kalshi contract settlement."""
     rows = db.execute("""SELECT id, ticker, phase, predicted_direction, close_at,
-                                start_price, target_price, issued_at
+                                start_price, target_price, issued_at, actual_direction
                          FROM kalshi_prediction_feedback
                          WHERE status='pending' AND close_at <= ?
                            AND phase IN ('EARLY_5M','LAST_5M')
                          ORDER BY close_at LIMIT 100""", (now,)).fetchall()
     for row in rows:
         (forecast_id, ticker, phase, predicted, close_at, start_text,
-         target_text, issued_at) = row
+         target_text, issued_at, official_direction) = row
+        # check_results() records the official Kalshi settlement before this
+        # secondary Kraken review runs. Never infer contract settlement from
+        # BTC's movement since the alert; that is a different measurement.
+        if official_direction not in ("UP", "DOWN"):
+            continue
         try:
             response = http.get(
                 "https://api.kraken.com/0/public/OHLC",
@@ -2849,26 +2854,26 @@ def evaluate_btc_forecasts(db, now):
                 continue
             peak = max(highs)
             trough = min(lows)
-            actual = ("UP" if actual_price > start_price else
-                      "DOWN" if actual_price < start_price else "FLAT")
-            correct = predicted == actual
+            spot_move = ("UP" if actual_price > start_price else
+                         "DOWN" if actual_price < start_price else "FLAT")
+            correct = predicted == official_direction
             reached = None
             if target_price is not None:
                 reached = peak >= target_price if predicted == "UP" else trough <= target_price
-            if reached and actual != predicted:
-                note = "First target was touched, then price reversed before settlement."
+            if reached and correct:
+                note = "First target was touched; official Kalshi settlement matched."
             elif reached:
-                note = "First target was touched; settlement direction also matched."
-            elif actual == predicted:
-                note = "Settlement direction matched; first target was not observed."
+                note = "First target was touched; official Kalshi settlement did not match."
+            elif correct:
+                note = "Official Kalshi settlement matched; first target was not observed."
             else:
-                note = "Direction missed and first target was not observed."
+                note = "Official Kalshi settlement did not match; first target was not observed."
             db.execute("""UPDATE kalshi_prediction_feedback
-                SET actual_direction=COALESCE(actual_direction,?), actual_price=?, evaluated_at=?,
+                SET actual_direction=?, actual_price=?, evaluated_at=?,
                     high_after_signal=?, low_after_signal=?, target_reached=?,
                     status='evaluated', note=?
                 WHERE id=? AND status='pending'""",
-                (actual, str(actual_price), now, str(peak), str(trough),
+                (official_direction, str(actual_price), now, str(peak), str(trough),
                  int(reached) if reached is not None else None,
                  note, forecast_id))
             db.execute("""CREATE TABLE IF NOT EXISTS rafa_close_estimates
@@ -2879,26 +2884,26 @@ def evaluate_btc_forecasts(db, now):
             if estimate is not None:
                 error = abs(actual_price-estimate)
                 db.execute("UPDATE rafa_close_estimates SET absolute_error=? WHERE id=?", (str(error),forecast_id))
-                estimate_line = f"📐 Cierre estimado: USD {estimate:,.2f}; error: USD {error:,.2f}\n".replace("\n", "\n")
-            target_line = ("Primer objetivo: tocado" if reached else
-                           "Primer objetivo: no observado" if reached is False else
-                           "Primer objetivo: sin dato")
-            reversal_line = ("🔄 El precio tocó el objetivo y luego revirtió antes del cierre.\n"
-                             if reached and actual != predicted else "")
-            notify("🏁 RESULTADO OFICIAL — EVALUACIÓN BTC\n"
+                estimate_line = f"📐 Cierre estimado BTC/USD: USD {estimate:,.2f}; error: USD {error:,.2f}\n"
+            target_line = ("Primer objetivo BTC/USD: tocado" if reached else
+                           "Primer objetivo BTC/USD: no observado" if reached is False else
+                           "Primer objetivo BTC/USD: sin dato")
+            settlement_label = "UP (YES)" if official_direction == "UP" else "DOWN (NO)"
+            notify("🏁 REVISIÓN BTC · LIQUIDACIÓN OFICIAL KALSHI\n"
                    f"🧾 {ticker} ({phase})\n"
-                   f"🔮 Pronóstico: {direction_label(predicted)} desde USD {start_price:,.2f}\n"
-                   f"📈 Máximo/mínimo después de la señal: USD {peak:,.2f} / USD {trough:,.2f}\n"
+                   f"🔮 Pronóstico del contrato: {direction_label(predicted)}\n"
+                   f"🏁 Resultado oficial Kalshi: {settlement_label}\n"
+                   f"{'✅ Pronóstico coincidió con la liquidación.' if correct else '❌ Pronóstico no coincidió con la liquidación.'}\n"
+                   f"💹 Movimiento BTC/USD desde la alerta: {direction_label(spot_move)} "
+                   f"(USD {start_price:,.2f} → USD {actual_price:,.2f})\n"
+                   f"📈 Máximo/mínimo BTC/USD después de la alerta: USD {peak:,.2f} / USD {trough:,.2f}\n"
                    f"🎯 {target_line} ({'USD ' + format(target_price, ',.2f') if target_price is not None else 'sin dato'})\n"
-                   f"📍 Cierre aproximado: {direction_label(actual)} en USD {actual_price:,.2f}\n"
-                   + estimate_line
-                   + reversal_line
-                   + ("✅ Dirección al cierre coincidió." if correct else
-                      "❌ Dirección al cierre falló; datos guardados."),
+                   + estimate_line,
                    db=db, broadcast=True)
         except (requests.RequestException, ValueError, KeyError, IndexError,
                 TypeError, StopIteration):
             log.exception("Could not evaluate BTC forecast for %s", ticker)
+
 
 
 def ensure_combo_learning_tables(db):
