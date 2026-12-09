@@ -976,7 +976,7 @@ def adaptive_model_allows(db, features, direction):
     return True
 
 def adaptive_model_prediction(db, features, now):
-    """Use a BTC model only if it was trained from this 06:00 NY session's forecasts."""
+    """Use a fresh BTC model trained on rolling seven-day forecast outcomes."""
     if features is None:
         return None
     row = db.execute("SELECT model_json,trained_at FROM adaptive_models WHERE name='btc_direction'").fetchone()
