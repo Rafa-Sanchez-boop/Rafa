@@ -1435,8 +1435,41 @@ def subscriber_acceptance_line(db, combo=False):
     return f"Aciertos: UP {counts['UP']} · DOWN {counts['DOWN']}"
 
 
-def subscriber_signal_message(db, direction):
-    return f"{subscriber_direction_label(direction)}\n{subscriber_acceptance_line(db)}"
+def subscriber_signal_message(db, direction, entry_price=None, target_price=None,
+                              projected_price=None, seconds_remaining=None,
+                              phase_label=None, target_eta_seconds=None):
+    """Give subscribers the BTC/USD levels available in the owner forecast."""
+    title = subscriber_direction_label(direction)
+    if phase_label:
+        title += f" · {phase_label}"
+
+    lines = [title]
+    if entry_price is not None:
+        lines.append(
+            f"💰 Entrada orientativa BTC/USD: USD {entry_price:,.2f} "
+            "(referencia al enviar la alerta)"
+        )
+    else:
+        lines.append("💰 Entrada BTC/USD: precio de referencia no disponible.")
+
+    if target_price is not None:
+        lines.append(f"🎯 Objetivo inicial / salida orientativa: USD {target_price:,.2f}")
+    else:
+        lines.append("🎯 Objetivo de salida: proyección numérica no disponible.")
+
+    if projected_price is not None and projected_price != target_price:
+        lines.append(f"📍 Proyección aproximada al cierre: USD {projected_price:,.2f}")
+
+    if target_eta_seconds is not None:
+        eta = max(0, int(target_eta_seconds))
+        lines.append(f"⏱ Tiempo estimado hasta el objetivo: {eta//60:02d}:{eta%60:02d}")
+    if seconds_remaining is not None:
+        remaining = max(0, int(seconds_remaining))
+        lines.append(f"⌛ Tiempo restante del contrato: {remaining//60:02d}:{remaining%60:02d}")
+
+    lines.append(subscriber_acceptance_line(db))
+    lines.append("Precios estimados: confirma la cotización vigente; pueden cambiar.")
+    return "\n".join(lines)
 
 
 def subscriber_combo_message(db, btc_direction, eth_direction):
@@ -2297,7 +2330,10 @@ def opening_impulse_signal(db, market, now):
         "Proyección experimental; espera confirmación del precio antes de operar."
     )
     if notify(message, db=db, broadcast=True,
-               subscriber_msg=subscriber_signal_message(db, reversal)):
+               subscriber_msg=subscriber_signal_message(
+                   db, reversal, entry_price=current_price, target_price=target,
+                   seconds_remaining=close_at-now, phase_label="PRIMER IMPULSO",
+                   target_eta_seconds=eta_seconds)):
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
             VALUES (?,?,?,?,?,?)""",
@@ -2651,7 +2687,10 @@ def signal(db, m, now, phase, kraken_direction=None):
         header = f"{direction_label(direction)} · {phase_label}"
         message = message.replace(header, f"{header}\n{confirmation}", 1)
     if notify(message, db=db, broadcast=True, photo=photo,
-               subscriber_msg=subscriber_signal_message(db, direction)):
+               subscriber_msg=subscriber_signal_message(
+                   db, direction, entry_price=start, target_price=first_target,
+                   projected_price=projected, seconds_remaining=remaining,
+                   phase_label=phase_label)):
         alerted_phases.add(alert_key)
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
