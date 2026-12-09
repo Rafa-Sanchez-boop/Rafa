@@ -1879,8 +1879,17 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
         f"{accuracy_line}\n"
         "Aviso anticipado; la proyección puede cambiar."
     )
-    if notify(message, db=db, broadcast=True,
-               subscriber_msg=subscriber_signal_message(db, direction)):
+    subscriber_side = "YES" if direction == "UP" else "NO"
+    subscriber_message = (
+        f"{subscriber_direction_label(direction)} · ALERTA HACIA 70%\n"
+        f"💰 Precio actual aproximado del lado {subscriber_side}: USD {current_side:.2f} "
+        "por contrato\n"
+        "🎯 Objetivo de esta alerta: USD 0.70 por contrato\n"
+        f"⏱ Tiempo estimado: {eta_label}\n"
+        f"{subscriber_acceptance_line(db)}\n"
+        "El precio de compra puede variar; confirma la cotización vigente."
+    )
+    if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         event_count = db.execute("""SELECT COUNT(*) FROM kalshi_reversal_alert_events
             WHERE ticker=? AND event LIKE 'target_70%'""", (ticker,)).fetchone()[0]
         event = "target_70" if event_count == 0 else f"target_70_{event_count+1}"
@@ -2560,7 +2569,20 @@ def mid_contract_analysis_signal(db, market, now):
         "Análisis estimado con mercado actual, operaciones recientes, velas y resultados oficiales previos."
     )
     ending = "ARRIBA" if direction == "UP" else "ABAJO"
-    subscriber_message = f"TERMINARÁ {ending} {subscriber_direction_label(direction)}"
+    side = "YES" if direction == "UP" else "NO"
+    entry_price = ask if direction == "UP" else Decimal("1")-bid
+    remaining_seconds = max(0, int(close_at-now))
+    remaining_label = f"{remaining_seconds//60:02d}:{remaining_seconds%60:02d}"
+    subscriber_message = (
+        f"TERMINARÁ {ending} {subscriber_direction_label(direction)}\n"
+        f"💰 Entrada orientativa Kalshi {side}: USD {entry_price:.2f} por contrato "
+        "(precio aproximado al enviar)\n"
+        f"🎯 Salida al cierre: el contrato paga USD 1.00 si termina {ending}; "
+        "USD 0.00 si no\n"
+        f"⏱ Tiempo hasta el cierre: {remaining_label}\n"
+        f"{subscriber_acceptance_line(db)}\n"
+        "La dirección es una proyección; el pago de USD 1.00 solo ocurre si acierta."
+    )
     if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         return
     alerted_phases.add(alert_key)
