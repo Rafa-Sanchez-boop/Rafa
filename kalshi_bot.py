@@ -1905,9 +1905,9 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
     subscriber_message = (
         f"{subscriber_direction_label(direction)} · ALERTA HACIA 70%\n"
         f"🟢 COMPRAR/ENTRAR en {direction} cuando BTC/USD esté cerca de "
-        f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'un precio de referencia disponible'}\n"
+        f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'no disponible; espera una cotización fiable'}\n"
         f"🔴 VENDER/salida aproximada cuando BTC/USD llegue a "
-        f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'un objetivo disponible'}\n"
+        f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'no disponible en esta alerta'}\n"
         f"⏱ Tiempo estimado hacia el 70%: {eta_label}\n"
         f"{subscriber_acceptance_line(db)}\n"
         "La alerta hacia 70% corresponde a Kalshi; los precios de entrada y salida son BTC/USD estimados."
@@ -2599,9 +2599,9 @@ def mid_contract_analysis_signal(db, market, now):
     subscriber_message = (
         f"TERMINARÁ {ending} {subscriber_direction_label(direction)}\n"
         f"🟢 COMPRAR/ENTRAR en {direction} cuando BTC/USD esté cerca de "
-        f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'un precio de referencia disponible'}\n"
+        f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'no disponible; espera una cotización fiable'}\n"
         f"🔴 VENDER/salida aproximada cuando BTC/USD llegue a "
-        f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'un objetivo disponible'}\n"
+        f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'no disponible en esta alerta'}\n"
         f"📍 Proyección BTC/USD al horizonte: "
         f"{'USD '+format(btc_projected, ',.2f') if btc_projected is not None else 'no disponible'}\n"
         f"⏱ Tiempo hasta el cierre: {remaining_label}\n"
