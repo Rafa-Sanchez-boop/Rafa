@@ -2550,27 +2550,30 @@ def mid_contract_analysis_signal(db, market, now):
                           if baseline_score < 0 else
                           learned_direction_value or
                           ("UP" if mid >= Decimal("0.50") else "DOWN"))
-    # MID_5M experiment: put live price and short-term evidence first.
-    score = (0.34*market_score + 0.18*path_score + 0.16*short_score
-             + 0.14*flow_score + 0.05*history_score
-             + 0.11*candle_score + 0.02*learned_score)
-    direction = ("UP" if score > 0 else "DOWN" if score < 0 else
-                 learned_direction_value or
-                 ("UP" if mid >= Decimal("0.50") else "DOWN"))
+    # Keep the previous stable score as the live closing direction.
+    # Evaluate the stricter filter separately as a shadow trial.
+    score = baseline_score
+    direction = baseline_direction
+
+    trial_score = (0.34*market_score + 0.18*path_score + 0.16*short_score
+                   + 0.14*flow_score + 0.05*history_score
+                   + 0.11*candle_score + 0.02*learned_score)
+    trial_direction = ("UP" if trial_score > 0 else "DOWN" if trial_score < 0 else
+                       learned_direction_value or
+                       ("UP" if mid >= Decimal("0.50") else "DOWN"))
     five_minute_return = (candles.get("5") or {}).get("return")
     five_minute_return = float(five_minute_return) if five_minute_return is not None else 0.0
-    market_disagrees = ((mid >= Decimal("0.55") and direction == "DOWN") or
-                        (mid <= Decimal("0.45") and direction == "UP"))
+    market_disagrees = ((mid >= Decimal("0.55") and trial_direction == "DOWN") or
+                        (mid <= Decimal("0.45") and trial_direction == "UP"))
     short_candle_disagrees = (
         abs(five_minute_return) >= 0.0015 and
-        ((five_minute_return > 0 and direction == "DOWN") or
-         (five_minute_return < 0 and direction == "UP")))
-    weak_projection = abs(score) < 0.25
+        ((five_minute_return > 0 and trial_direction == "DOWN") or
+         (five_minute_return < 0 and trial_direction == "UP")))
+    weak_projection = abs(trial_score) < 0.25
     if market_disagrees or short_candle_disagrees or weak_projection:
-        direction = "WAIT"
+        trial_direction = "WAIT"
 
-    accuracy_direction = baseline_direction if direction == "WAIT" else direction
-    accuracy, accuracy_count = mid_contract_analysis_accuracy(db, accuracy_direction)
+    accuracy, accuracy_count = mid_contract_analysis_accuracy(db, direction)
     confirmation = ""
     if direction != "WAIT" and accuracy is not None and accuracy_count >= 30 and accuracy > 0.80:
         confirmation = f"✅ CONFIRMADO {direction_label(direction)} 100%\n"
@@ -2647,7 +2650,7 @@ def mid_contract_analysis_signal(db, market, now):
         (ticker, phase, now, direction, BOT_VERSION, RULES_SNAPSHOT))
     db.execute("""INSERT OR IGNORE INTO mid5m_experiment_predictions
         (ticker,issued_at,baseline_direction,trial_direction)
-        VALUES (?,?,?,?)""", (ticker, now, baseline_direction, direction))
+        VALUES (?,?,?,?)""", (ticker, now, baseline_direction, trial_direction))
     if direction != "WAIT":
         training_features = learned[1] if learned and learned[1] is not None else None
         db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
@@ -2659,9 +2662,9 @@ def mid_contract_analysis_signal(db, market, now):
              RULES_SNAPSHOT,
              json.dumps(training_features, separators=(",", ":"))
              if training_features is not None else None))
-    log.info("Minute-five BTC trial: %s baseline=%s trial=%s score=%.3f "
-             "market_disagrees=%s short_5m_disagrees=%s",
-             ticker, baseline_direction, direction, score,
+    log.info("Minute-five BTC trial: %s live=%s baseline=%s trial=%s "
+             "trial_score=%.3f market_disagrees=%s short_5m_disagrees=%s",
+             ticker, direction, baseline_direction, trial_direction, trial_score,
              market_disagrees, short_candle_disagrees)
     if direction != "WAIT":
         maybe_send_owner_operation(
