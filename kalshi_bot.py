@@ -1193,34 +1193,35 @@ def learned_direction(db, market, asset, now, phase):
 def maybe_train_adaptive_model(db, now):
     """Retrain from a rolling seven-day window as fresh official outcomes arrive."""
     window_start = now - ADAPTIVE_TRAIN_WINDOW_SECONDS
-    count = db.execute("""SELECT COUNT(*) FROM kalshi_prediction_feedback
+    eligible = """FROM kalshi_prediction_feedback
         WHERE status='evaluated' AND source='bot_forecast' AND model_features IS NOT NULL
-          AND actual_direction IN ('UP','DOWN')
-          AND issued_at>=? AND issued_at<?""",
+          AND actual_direction IN ('UP','DOWN')"""
+    recent_count = db.execute(
+        "SELECT COUNT(*) " + eligible + " AND issued_at>=? AND issued_at<?",
         (window_start, now)).fetchone()[0]
+    total_seen = db.execute("SELECT COUNT(*) " + eligible).fetchone()[0]
     state_key = "adaptive_training_state_rolling_7d"
     row = db.execute("SELECT value FROM telegram_state WHERE key=?", (state_key,)).fetchone()
-    previous_count = 0
+    previous_total = 0
     if row:
         try:
-            previous_count = int(row[0].rsplit(":", 1)[-1])
+            previous_total = int(row[0].rsplit(":", 1)[-1])
         except (TypeError, ValueError):
-            previous_count = 0
-    has_model = db.execute(
-        "SELECT 1 FROM adaptive_models WHERE name='btc_direction'").fetchone() is not None
-    if count < 50:
-        if row is None or count >= previous_count + ADAPTIVE_TRAIN_RETRY_NEW_EXAMPLES:
+            previous_total = 0
+    if recent_count < 50:
+        if row is None or total_seen >= previous_total + ADAPTIVE_TRAIN_RETRY_NEW_EXAMPLES:
             log.info("Continuous training waiting for 50 scored forecasts in the last 7 days; currently %d",
-                     count)
-            state = f"pending:{count}"
+                     recent_count)
+            state = f"pending:{total_seen}"
             db.execute("""INSERT INTO telegram_state(key,value) VALUES (?,?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (state_key, state))
         return
-    if has_model and row is not None and count < previous_count + ADAPTIVE_TRAIN_RETRY_NEW_EXAMPLES:
+    if row is not None and total_seen < previous_total + ADAPTIVE_TRAIN_RETRY_NEW_EXAMPLES:
         return
-    log.info("Continuous training pass: reviewing %d scored forecasts from the last 7 days", count)
+    log.info("Continuous training pass: reviewing %d scored forecasts in the last 7 days",
+             recent_count)
     trained = train_adaptive_model(db, now)
-    state = f"{'trained' if trained else 'pending'}:{count}"
+    state = f"{'trained' if trained else 'pending'}:{total_seen}"
     db.execute("""INSERT INTO telegram_state(key,value) VALUES (?,?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (state_key, state))
 
