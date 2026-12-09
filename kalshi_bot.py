@@ -48,6 +48,9 @@ COMBO_REVIEW_MIN_PAIRS = 8
 COMBO_POOR_PAIR_ACCURACY = 0.60
 COMBO_POOR_LEG_ACCURACY = 0.65
 COMBO_TRAIN_MIN_LEGS = 24
+ADAPTIVE_TRAIN_WINDOW_SECONDS = 7 * 24 * 60 * 60
+ADAPTIVE_TRAIN_RETRY_NEW_EXAMPLES = 5
+ADAPTIVE_MODEL_MAX_AGE_SECONDS = 48 * 60 * 60
 COMBO_DEFAULT_WEIGHTS = {
     "market": 0.44, "path": 0.20, "level": 0.08,
     "spot": 0.20, "cycles": 0.04, "calibration": 0.04,
@@ -842,7 +845,7 @@ def journal_opening_quote(db, market, now, open_at, close_at):
 def make_model_features(phase, mid, kalshi_change, remaining, btc_streak):
     """Use Kalshi and historical features only; Kraken is excluded from direction."""
     return [
-        1.0 if phase == "LAST_5M" else 0.0,
+        1.0 if phase in ("LAST_5M", "MID_5M") else 0.0,
         float(mid),
         float(kalshi_change) * 10.0,
         max(0.0, min(1.0, float(remaining) / 900.0)),
@@ -857,7 +860,7 @@ def _sigmoid(value):
 
 def train_adaptive_model(db, now):
     """Fit a small local classifier from settled, out-of-sample bot forecasts."""
-    session_start = pattern_session_start(now)
+    window_start = now - ADAPTIVE_TRAIN_WINDOW_SECONDS
     rows = db.execute("""SELECT model_features, actual_direction
         FROM kalshi_prediction_feedback
         WHERE status='evaluated' AND source='bot_forecast'
@@ -865,7 +868,7 @@ def train_adaptive_model(db, now):
           AND actual_direction IN ('UP','DOWN')
           AND issued_at>=? AND issued_at<?
         ORDER BY evaluated_at ASC""",
-        (session_start, now)).fetchall()
+        (window_start, now)).fetchall()
     examples = []
     for raw_features, actual in rows:
         try:
@@ -930,7 +933,7 @@ def train_adaptive_model(db, now):
         "weights": weights, "means": means, "scales": scales,
         "balanced_accuracy": balanced_accuracy, "samples": len(examples),
         "validation_samples": len(validation),
-        "pattern_session_start": session_start,
+        "training_window_start": window_start, "trained_at": now,
     }
     db.execute("""INSERT INTO adaptive_models(name, model_json, trained_at, samples, validation_score)
         VALUES ('btc_direction', ?, ?, ?, ?)
@@ -976,12 +979,13 @@ def adaptive_model_prediction(db, features, now):
     """Use a BTC model only if it was trained from this 06:00 NY session's forecasts."""
     if features is None:
         return None
-    row = db.execute("SELECT model_json FROM adaptive_models WHERE name='btc_direction'").fetchone()
+    row = db.execute("SELECT model_json,trained_at FROM adaptive_models WHERE name='btc_direction'").fetchone()
     if not row:
         return None
     try:
         model = json.loads(row[0])
-        if (model.get("pattern_session_start") != pattern_session_start(now)
+        trained_at = float(row[1])
+        if (now-trained_at > ADAPTIVE_MODEL_MAX_AGE_SECONDS
                 or len(model.get("means", [])) != len(features)
                 or model.get("samples", 0) < 50
                 or model.get("validation_samples", 0) < 10
@@ -1158,7 +1162,7 @@ def learned_direction(db, market, asset, now, phase):
     else:
         direction = "UP" if mid >= Decimal("0.50") else "DOWN"
     btc_streak, _, _, cycle_summary = prepare_btc_opening_context(db, now)
-    feature_phase = "LAST_5M" if phase in ("LAST_5M", "COMBO_5M") else "EARLY_5M"
+    feature_phase = "LAST_5M" if phase in ("LAST_5M", "MID_5M", "COMBO_5M") else "EARLY_5M"
     features = make_model_features(feature_phase, mid, quote_change,
                                    close_at-now, btc_streak)
     if asset == "BTC":
@@ -1187,29 +1191,39 @@ def learned_direction(db, market, asset, now, phase):
 
 
 def maybe_train_adaptive_model(db, now):
-    """Run the daily self-learning pass at 9 a.m. New York time, retrying on new results."""
-    local_now = datetime.fromtimestamp(now, ZoneInfo("America/New_York"))
-    if (local_now.hour, local_now.minute) < (9, 0):
-        return
-    today = local_now.strftime("%Y-%m-%d")
-    session_start = pattern_session_start(now)
+    """Retrain from a rolling seven-day window as fresh official outcomes arrive."""
+    window_start = now - ADAPTIVE_TRAIN_WINDOW_SECONDS
     count = db.execute("""SELECT COUNT(*) FROM kalshi_prediction_feedback
         WHERE status='evaluated' AND source='bot_forecast' AND model_features IS NOT NULL
           AND actual_direction IN ('UP','DOWN')
           AND issued_at>=? AND issued_at<?""",
-        (session_start, now)).fetchone()[0]
-    state_key = f"adaptive_training_state_6am_{int(session_start)}"
+        (window_start, now)).fetchone()[0]
+    state_key = "adaptive_training_state_rolling_7d"
     row = db.execute("SELECT value FROM telegram_state WHERE key=?", (state_key,)).fetchone()
-    if row and row[0].startswith(today + ":"):
-        _, status, previous_count = row[0].split(":")
-        if status == "trained" or count < int(previous_count) + 5:
-            return
-    log.info("Daily self-learning pass at %s: reviewing %d settled bot forecasts",
-             local_now.strftime("%Y-%m-%d %H:%M %Z"), count)
+    previous_count = 0
+    if row:
+        try:
+            previous_count = int(row[0].rsplit(":", 1)[-1])
+        except (TypeError, ValueError):
+            previous_count = 0
+    has_model = db.execute(
+        "SELECT 1 FROM adaptive_models WHERE name='btc_direction'").fetchone() is not None
+    if count < 50:
+        if row is None or count >= previous_count + ADAPTIVE_TRAIN_RETRY_NEW_EXAMPLES:
+            log.info("Continuous training waiting for 50 scored forecasts in the last 7 days; currently %d",
+                     count)
+            state = f"pending:{count}"
+            db.execute("""INSERT INTO telegram_state(key,value) VALUES (?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (state_key, state))
+        return
+    if has_model and row is not None and count < previous_count + ADAPTIVE_TRAIN_RETRY_NEW_EXAMPLES:
+        return
+    log.info("Continuous training pass: reviewing %d scored forecasts from the last 7 days", count)
     trained = train_adaptive_model(db, now)
-    state = f"{today}:{'trained' if trained else 'pending'}:{count}"
+    state = f"{'trained' if trained else 'pending'}:{count}"
     db.execute("""INSERT INTO telegram_state(key,value) VALUES (?,?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (state_key, state))
+
 
 
 def adaptive_direction_gate(db, phase, direction, asset="BTC"):
@@ -2594,13 +2608,16 @@ def mid_contract_analysis_signal(db, market, now):
         (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
         VALUES (?,?,?,?,?,?)""",
         (ticker, phase, now, direction, BOT_VERSION, RULES_SNAPSHOT))
+    training_features = learned[1] if learned and learned[1] is not None else None
     db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
         (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
          target_price,status,source,bot_version,rules_snapshot,model_features)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (f"kalshi-cycle:{ticker}:{phase}", ticker, phase, direction, now,
          close_at, None, None, "pending", "bot_forecast", BOT_VERSION,
-         RULES_SNAPSHOT, None))
+         RULES_SNAPSHOT,
+         json.dumps(training_features, separators=(",", ":"))
+         if training_features is not None else None))
     log.info("Minute-five BTC closing analysis sent: %s %s score=%.3f",
              ticker, direction, score)
     maybe_send_owner_operation(
