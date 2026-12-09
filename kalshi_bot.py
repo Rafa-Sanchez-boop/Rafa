@@ -3966,7 +3966,7 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         "cuando Kalshi publique ambos resultados."
     )
     if not notify(message, db=db, broadcast=True,
-                   subscriber_msg=subscriber_combo_message(db, btc_leg["direction"], eth_leg["direction"])):
+                   subscriber_msg=(\n                       f"COMBO · BTC {subscriber_direction_label(btc_leg[\"direction\"])} · "\n                       f"ETH {subscriber_direction_label(eth_leg[\"direction\"])}\\n"\n                       f"{subscriber_acceptance_line(db, combo=True)}")):
         return
     record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
     if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
