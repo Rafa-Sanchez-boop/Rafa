@@ -1400,6 +1400,27 @@ def subscriber_direction_label(direction):
     return "🟢 UP ⬆️" if direction == "UP" else "🔴 DOWN ⬇️"
 
 
+def subscriber_btc_usd_levels(direction, now, horizon_seconds):
+    """Return BTC/USD entry reference, directional target, and horizon projection."""
+    current = None
+    if kraken_last_quote is not None and now-kraken_last_quote[0] <= 30:
+        current = kraken_last_quote[1]
+
+    projection = kraken_close_projection(now, max(1, horizon_seconds))
+    if projection is None:
+        return current, None, None
+
+    start, raw_projected = projection
+    move = abs(raw_projected-start)
+    if move <= 0:
+        return start, None, None
+    projected = start+move if direction == "UP" else start-move
+    capped = kraken_nearest_level_projection(
+        now, direction, (start, projected))
+    target = capped[1] if capped is not None and capped[1] != start else projected
+    return start, target, projected
+
+
 def subscriber_acceptance_line(db, combo=False):
     """Count previously settled correct subscriber predictions by direction."""
     if combo:
@@ -1879,15 +1900,17 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
         f"{accuracy_line}\n"
         "Aviso anticipado; la proyección puede cambiar."
     )
-    subscriber_side = "YES" if direction == "UP" else "NO"
+    btc_entry, btc_target, btc_projected = subscriber_btc_usd_levels(
+        direction, now, eta)
     subscriber_message = (
         f"{subscriber_direction_label(direction)} · ALERTA HACIA 70%\n"
-        f"💰 Precio actual aproximado del lado {subscriber_side}: USD {current_side:.2f} "
-        "por contrato\n"
-        "🎯 Objetivo de esta alerta: USD 0.70 por contrato\n"
-        f"⏱ Tiempo estimado: {eta_label}\n"
+        f"🟢 COMPRAR/ENTRAR en {direction} cuando BTC/USD esté cerca de "
+        f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'un precio de referencia disponible'}\n"
+        f"🔴 VENDER/salida aproximada cuando BTC/USD llegue a "
+        f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'un objetivo disponible'}\n"
+        f"⏱ Tiempo estimado hacia el 70%: {eta_label}\n"
         f"{subscriber_acceptance_line(db)}\n"
-        "El precio de compra puede variar; confirma la cotización vigente."
+        "La alerta hacia 70% corresponde a Kalshi; los precios de entrada y salida son BTC/USD estimados."
     )
     if notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         event_count = db.execute("""SELECT COUNT(*) FROM kalshi_reversal_alert_events
@@ -2569,19 +2592,21 @@ def mid_contract_analysis_signal(db, market, now):
         "Análisis estimado con mercado actual, operaciones recientes, velas y resultados oficiales previos."
     )
     ending = "ARRIBA" if direction == "UP" else "ABAJO"
-    side = "YES" if direction == "UP" else "NO"
-    entry_price = ask if direction == "UP" else Decimal("1")-bid
     remaining_seconds = max(0, int(close_at-now))
     remaining_label = f"{remaining_seconds//60:02d}:{remaining_seconds%60:02d}"
+    btc_entry, btc_target, btc_projected = subscriber_btc_usd_levels(
+        direction, now, remaining_seconds)
     subscriber_message = (
         f"TERMINARÁ {ending} {subscriber_direction_label(direction)}\n"
-        f"💰 Entrada orientativa Kalshi {side}: USD {entry_price:.2f} por contrato "
-        "(precio aproximado al enviar)\n"
-        f"🎯 Salida al cierre: el contrato paga USD 1.00 si termina {ending}; "
-        "USD 0.00 si no\n"
+        f"🟢 COMPRAR/ENTRAR en {direction} cuando BTC/USD esté cerca de "
+        f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'un precio de referencia disponible'}\n"
+        f"🔴 VENDER/salida aproximada cuando BTC/USD llegue a "
+        f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'un objetivo disponible'}\n"
+        f"📍 Proyección BTC/USD al horizonte: "
+        f"{'USD '+format(btc_projected, ',.2f') if btc_projected is not None else 'no disponible'}\n"
         f"⏱ Tiempo hasta el cierre: {remaining_label}\n"
         f"{subscriber_acceptance_line(db)}\n"
-        "La dirección es una proyección; el pago de USD 1.00 solo ocurre si acierta."
+        "Niveles BTC/USD aproximados; confirma el precio actual antes de entrar."
     )
     if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         return
