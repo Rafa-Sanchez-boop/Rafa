@@ -2483,6 +2483,10 @@ def mid_contract_analysis_signal(db, market, now):
     if (opened_at is None or close_at is None or close_at <= now
             or abs((close_at-opened_at)-900) > 60 or now-opened_at < 300):
         return
+    db.execute("""CREATE TABLE IF NOT EXISTS mid5m_experiment_predictions
+        (ticker TEXT PRIMARY KEY, issued_at REAL NOT NULL,
+         baseline_direction TEXT NOT NULL, trial_direction TEXT NOT NULL,
+         actual_direction TEXT, evaluated_at REAL)""")
     phase = "MID_5M"
     alert_key = (ticker, phase)
     if alert_key in alerted_phases:
@@ -2539,21 +2543,44 @@ def mid_contract_analysis_signal(db, market, now):
     market_score = max(-1.0, min(1.0, float((mid-Decimal("0.50"))/Decimal("0.15"))))
     path_score = max(-1.0, min(1.0, float(since_open_change/Decimal("0.05"))))
     short_score = max(-1.0, min(1.0, float(one_minute_change/Decimal("0.025"))))
-    score = (0.28*market_score + 0.18*path_score + 0.14*short_score
-             + 0.16*flow_score + 0.12*history_score
-             + 0.08*candle_score + 0.04*learned_score)
-    direction = "UP" if score > 0 else "DOWN" if score < 0 else (
-        learned_direction_value or ("UP" if mid >= Decimal("0.50") else "DOWN"))
+    baseline_score = (0.28*market_score + 0.18*path_score + 0.14*short_score
+                      + 0.16*flow_score + 0.12*history_score
+                      + 0.08*candle_score + 0.04*learned_score)
+    baseline_direction = ("UP" if baseline_score > 0 else "DOWN"
+                          if baseline_score < 0 else
+                          learned_direction_value or
+                          ("UP" if mid >= Decimal("0.50") else "DOWN"))
+    # MID_5M experiment: put live price and short-term evidence first.
+    score = (0.34*market_score + 0.18*path_score + 0.16*short_score
+             + 0.14*flow_score + 0.05*history_score
+             + 0.11*candle_score + 0.02*learned_score)
+    direction = ("UP" if score > 0 else "DOWN" if score < 0 else
+                 learned_direction_value or
+                 ("UP" if mid >= Decimal("0.50") else "DOWN"))
+    five_minute_return = (candles.get("5") or {}).get("return")
+    five_minute_return = float(five_minute_return) if five_minute_return is not None else 0.0
+    market_disagrees = ((mid >= Decimal("0.55") and direction == "DOWN") or
+                        (mid <= Decimal("0.45") and direction == "UP"))
+    short_candle_disagrees = (
+        abs(five_minute_return) >= 0.0015 and
+        ((five_minute_return > 0 and direction == "DOWN") or
+         (five_minute_return < 0 and direction == "UP")))
+    weak_projection = abs(score) < 0.25
+    if market_disagrees or short_candle_disagrees or weak_projection:
+        direction = "WAIT"
 
-    accuracy, accuracy_count = mid_contract_analysis_accuracy(db, direction)
+    accuracy_direction = baseline_direction if direction == "WAIT" else direction
+    accuracy, accuracy_count = mid_contract_analysis_accuracy(db, accuracy_direction)
     confirmation = ""
-    if accuracy is not None and accuracy_count >= 30 and accuracy > 0.80:
+    if direction != "WAIT" and accuracy is not None and accuracy_count >= 30 and accuracy > 0.80:
         confirmation = f"✅ CONFIRMADO {direction_label(direction)} 100%\n"
     if accuracy is None or accuracy_count < 30:
         accuracy_text = f"📊 Acierto histórico de esta fase: reuniendo muestra ({accuracy_count}/30)."
     else:
-        accuracy_text = (f"📊 Acierto histórico MID_5M para {direction}: "
-                         f"{accuracy:.0%} (n={accuracy_count}).")
+        accuracy_text = (f"📊 Historial MID_5M para "
+                         f"{accuracy_direction if direction == 'WAIT' else direction}: "
+                         f"{accuracy:.0%} (n={accuracy_count})" +
+                         ("; referencia, no proyección." if direction == "WAIT" else "."))
 
     candle_parts = []
     for interval in ("1", "5", "15"):
@@ -2570,10 +2597,12 @@ def mid_contract_analysis_signal(db, market, now):
         buying_text = "Compras ejecutadas (60s): sin datos de operaciones clasificables."
     closed_text = (f"Últimos {len(closed)} cierres oficiales: UP {closed_up} · DOWN {closed_down}."
                    if closed else "Cierres oficiales recientes: todavía no hay datos.")
+    projection_text = ("⚠️ SEÑALES EN CONFLICTO · ESPERAR"
+                       if direction == "WAIT" else direction_label(direction))
     message = (
         f"🧭 BTC 15M · ANÁLISIS DESPUÉS DE 5 MIN\n"
         f"🧾 Contrato: {ticker}\n"
-        f"🔮 Proyección al cierre: {direction_label(direction)}\n"
+        f"🔮 Proyección al cierre: {projection_text}\n"
         f"{confirmation}"
         f"📊 Kalshi ahora: UP {mid:.0%} · DOWN {1-mid:.0%}; "
         f"cambio desde inicio {since_open_change:+.1%}; último minuto {one_minute_change:+.1%}.\n"
@@ -2585,23 +2614,30 @@ def mid_contract_analysis_signal(db, market, now):
         f"{accuracy_text}\n"
         "Análisis estimado con mercado actual, operaciones recientes, velas y resultados oficiales previos."
     )
-    ending = "ARRIBA" if direction == "UP" else "ABAJO"
     remaining_seconds = max(0, int(close_at-now))
     remaining_label = f"{remaining_seconds//60:02d}:{remaining_seconds%60:02d}"
-    btc_entry, btc_target, btc_projected = subscriber_btc_usd_levels(
-        direction, now, remaining_seconds)
-    subscriber_message = (
-        f"TERMINARÁ {ending} {subscriber_direction_label(direction)}\n"
-        f"🟢 COMPRAR/ENTRAR en {direction} cuando BTC/USD esté cerca de "
-        f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'no disponible; espera una cotización fiable'}\n"
-        f"🔴 VENDER/salida aproximada cuando BTC/USD llegue a "
-        f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'no disponible en esta alerta'}\n"
-        f"📍 Proyección BTC/USD al horizonte: "
-        f"{'USD '+format(btc_projected, ',.2f') if btc_projected is not None else 'no disponible'}\n"
-        f"⏱ Tiempo hasta el cierre: {remaining_label}\n"
-        f"{subscriber_acceptance_line(db)}\n"
-        "Niveles BTC/USD aproximados; confirma el precio actual antes de entrar."
-    )
+    if direction == "WAIT":
+        subscriber_message = (
+            "⚠️ SEÑALES EN CONFLICTO · ESPERAR\n"
+            "No hay una dirección confirmada para este contrato.\n"
+            f"⏱ Tiempo hasta el cierre: {remaining_label}\n"
+            f"{subscriber_acceptance_line(db)}")
+    else:
+        ending = "ARRIBA" if direction == "UP" else "ABAJO"
+        btc_entry, btc_target, btc_projected = subscriber_btc_usd_levels(
+            direction, now, remaining_seconds)
+        subscriber_message = (
+            f"TERMINARÁ {ending} {subscriber_direction_label(direction)}\n"
+            f"🟢 COMPRAR/ENTRAR en {direction} cuando BTC/USD esté cerca de "
+            f"{'USD '+format(btc_entry, ',.2f') if btc_entry is not None else 'no disponible; espera una cotización fiable'}\n"
+            f"🔴 VENDER/salida aproximada cuando BTC/USD llegue a "
+            f"{'USD '+format(btc_target, ',.2f') if btc_target is not None else 'no disponible en esta alerta'}\n"
+            f"📍 Proyección BTC/USD al horizonte: "
+            f"{'USD '+format(btc_projected, ',.2f') if btc_projected is not None else 'no disponible'}\n"
+            f"⏱ Tiempo hasta el cierre: {remaining_label}\n"
+            f"{subscriber_acceptance_line(db)}\n"
+            "Niveles BTC/USD aproximados; confirma el precio actual antes de entrar."
+        )
     if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         return
     alerted_phases.add(alert_key)
@@ -2609,21 +2645,28 @@ def mid_contract_analysis_signal(db, market, now):
         (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
         VALUES (?,?,?,?,?,?)""",
         (ticker, phase, now, direction, BOT_VERSION, RULES_SNAPSHOT))
-    training_features = learned[1] if learned and learned[1] is not None else None
-    db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
-        (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
-         target_price,status,source,bot_version,rules_snapshot,model_features)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (f"kalshi-cycle:{ticker}:{phase}", ticker, phase, direction, now,
-         close_at, None, None, "pending", "bot_forecast", BOT_VERSION,
-         RULES_SNAPSHOT,
-         json.dumps(training_features, separators=(",", ":"))
-         if training_features is not None else None))
-    log.info("Minute-five BTC closing analysis sent: %s %s score=%.3f",
-             ticker, direction, score)
-    maybe_send_owner_operation(
-        db, market, now, direction, score, mid, bid, ask, accuracy,
-        accuracy_count, crossings, above_share, one_minute_change)
+    db.execute("""INSERT OR IGNORE INTO mid5m_experiment_predictions
+        (ticker,issued_at,baseline_direction,trial_direction)
+        VALUES (?,?,?,?)""", (ticker, now, baseline_direction, direction))
+    if direction != "WAIT":
+        training_features = learned[1] if learned and learned[1] is not None else None
+        db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
+            (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,
+             target_price,status,source,bot_version,rules_snapshot,model_features)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (f"kalshi-cycle:{ticker}:{phase}", ticker, phase, direction, now,
+             close_at, None, None, "pending", "bot_forecast", BOT_VERSION,
+             RULES_SNAPSHOT,
+             json.dumps(training_features, separators=(",", ":"))
+             if training_features is not None else None))
+    log.info("Minute-five BTC trial: %s baseline=%s trial=%s score=%.3f "
+             "market_disagrees=%s short_5m_disagrees=%s",
+             ticker, baseline_direction, direction, score,
+             market_disagrees, short_candle_disagrees)
+    if direction != "WAIT":
+        maybe_send_owner_operation(
+            db, market, now, direction, score, mid, bid, ask, accuracy,
+            accuracy_count, crossings, above_share, one_minute_change)
 
 
 def signal(db, m, now, phase, kraken_direction=None):
@@ -3268,6 +3311,10 @@ def check_results(db, now):
     # Include shadow combo candidates so they can be calibrated against official settlements.
     ensure_combo_forecast_table(db)
     ensure_kalshi_reversal_alert_events(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS mid5m_experiment_predictions
+        (ticker TEXT PRIMARY KEY, issued_at REAL NOT NULL,
+         baseline_direction TEXT NOT NULL, trial_direction TEXT NOT NULL,
+         actual_direction TEXT, evaluated_at REAL)""")
     # Use Kalshi's official result field, never Kraken, for completed markets.
     rows = db.execute("""SELECT ticker FROM (
             SELECT ticker FROM kalshi_only_alerts
@@ -3284,6 +3331,24 @@ def check_results(db, now):
         db.execute("INSERT OR IGNORE INTO kalshi_only_results VALUES (?,?,?)",
                    (ticker, result, now))
         actual_direction = "UP" if result == "yes" else "DOWN"
+        db.execute("""UPDATE mid5m_experiment_predictions
+            SET actual_direction=?, evaluated_at=?
+            WHERE ticker=? AND actual_direction IS NULL""",
+            (actual_direction, now, ticker))
+        experiment_rows = db.execute("""SELECT baseline_direction,trial_direction,
+            actual_direction FROM mid5m_experiment_predictions
+            WHERE actual_direction IS NOT NULL ORDER BY evaluated_at DESC LIMIT 100""").fetchall()
+        if experiment_rows:
+            baseline_hits = sum(row[0] == row[2] for row in experiment_rows)
+            actionable = [row for row in experiment_rows if row[1] in ("UP","DOWN")]
+            trial_hits = sum(row[1] == row[2] for row in actionable)
+            log.info("MID_5M experiment evaluated: baseline=%d/%d (%.1f%%), "
+                     "trial=%d/%d directional (%.1f%%), coverage=%.1f%%",
+                     baseline_hits, len(experiment_rows),
+                     100*baseline_hits/len(experiment_rows),
+                     trial_hits, len(actionable),
+                     100*trial_hits/len(actionable) if actionable else 0.0,
+                     100*len(actionable)/len(experiment_rows))
         operation = db.execute("""SELECT direction,entry_price FROM
             owner_operation_recommendations
             WHERE ticker=? AND actual_direction IS NULL""", (ticker,)).fetchone()
@@ -3337,6 +3402,8 @@ def check_results(db, now):
         predictions = db.execute("""SELECT phase, direction FROM kalshi_only_alerts
             WHERE ticker=?""", (ticker,)).fetchall()
         for phase, direction in predictions:
+            if phase == "MID_5M" and direction == "WAIT":
+                continue
             if phase in ("COMBO_5M", "COMBO_6M"):
                 continue
             actual_direction = "UP" if result == "yes" else "DOWN"
