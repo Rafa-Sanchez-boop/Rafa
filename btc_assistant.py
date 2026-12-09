@@ -588,7 +588,7 @@ def _is_owner_private_message(message):
 
 def _asks_for_current_publications(question):
     return bool(re.search(
-        r"\\b(noticias?|publicaciones?|art[ií]culos?|posts?|tweets?|twitter|reddit|rumores?|titulares|actualidad|qu[eé] se dice|publicado)\\b",
+        r"\b(noticias?|publicaciones?|art[ií]culos?|posts?|tweets?|twitter|reddit|rumores?|titulares|actualidad|qu[eé] se dice|publicado)\b",
         question, re.IGNORECASE))
 
 
@@ -634,11 +634,11 @@ def ai_answer(question, snap, feedback_context="", is_owner=False):
         request_body = {
             "model": OPENAI_MODEL,
             "instructions": system,
-            "input": "DATOS DE MERCADO (capturados ahora):\\n"
+            "input": "DATOS DE MERCADO (capturados ahora):\n"
                      + json.dumps(snap, ensure_ascii=False)
-                     + "\\n\\nERRORES Y RESULTADOS RECIENTES:\\n"
+                     + "\n\nERRORES Y RESULTADOS RECIENTES:\n"
                      + (feedback_context or "Sin historial disponible.")
-                     + "\\n\\nPREGUNTA DEL USUARIO: " + question,
+                     + "\n\nPREGUNTA DEL USUARIO: " + question,
             "max_output_tokens": 350,
         }
         if search_publications:
@@ -673,10 +673,10 @@ def ai_answer(question, snap, feedback_context="", is_owner=False):
                         sources.append((citation.get("title") or "Fuente", url))
         if not answer_parts:
             return "La IA no devolvió texto para esta pregunta. Prueba otra vez."
-        answer = "\\n".join(answer_parts).strip()
+        answer = "\n".join(answer_parts).strip()
         if search_publications and sources:
-            answer += "\\n\\nFuentes públicas consultadas:"
-            answer += "".join(f"\\n- {title}: {url}" for title, url in sources[:4])
+            answer += "\n\nFuentes públicas consultadas:"
+            answer += "".join(f"\n- {title}: {url}" for title, url in sources[:4])
         return answer[:3900]
     except (requests.RequestException, ValueError, KeyError, TypeError):
         log.exception("OpenAI market assistant request failed")
