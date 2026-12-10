@@ -44,6 +44,7 @@ OWNER_COMMANDS = COMMANDS + [
     {"command": "invitar", "description": "Crear invitación de un solo uso"},
     {"command": "autorizar", "description": "Autorizar ID de usuario"},
     {"command": "expulsar", "description": "Revocar acceso por ID"},
+    {"command": "usuarios", "description": "Ver usuarios con nombre y estado"},
     {"command": "invitados", "description": "Listar usuarios autorizados"},
     {"command": "cancelarinvitaciones", "description": "Anular invitaciones pendientes"},
 ]
@@ -426,6 +427,10 @@ def init_access(db):
     db.execute("CREATE TABLE IF NOT EXISTS telegram_allowed (chat_id TEXT PRIMARY KEY)")
     db.execute("""CREATE TABLE IF NOT EXISTS telegram_invites
                   (digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS telegram_user_profiles
+                  (chat_id TEXT PRIMARY KEY, username TEXT NOT NULL DEFAULT '',
+                   first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '',
+                   last_seen_at INTEGER NOT NULL)""")
     # One-time migration preserves all existing private subscribers. Never repeat
     # it, otherwise a revoked user could regain access after a restart.
     if not db.execute("SELECT 1 FROM telegram_state WHERE key='private_access_v1'").fetchone():
@@ -455,6 +460,20 @@ def redeem_invite(db, chat_id, token):
     return True
 
 
+def record_user_profile(db, chat_id, user, seen=True):
+    """Save the Telegram name and handle shared with the bot in a private message."""
+    db.execute("""INSERT INTO telegram_user_profiles
+                  (chat_id, username, first_name, last_name, last_seen_at)
+                  VALUES (?, ?, ?, ?, ?)
+                  ON CONFLICT(chat_id) DO UPDATE SET
+                    username=excluded.username,
+                    first_name=excluded.first_name,
+                    last_name=excluded.last_name,
+                    last_seen_at=excluded.last_seen_at""",
+               (chat_id, str(user.get("username") or "")[:64],
+                str(user.get("first_name") or "")[:128],
+                str(user.get("last_name") or "")[:128], int(time.time()) if seen else 0))
+
 def access_admin(db, command, question):
     if command == "/invitar":
         response = session.get(TELEGRAM_BASE + TOKEN + "/getMe", timeout=10)
@@ -470,9 +489,58 @@ def access_admin(db, command, question):
     if command == "/cancelarinvitaciones":
         db.execute("DELETE FROM telegram_invites")
         return "Invitaciones pendientes anuladas."
-    if command == "/invitados":
-        rows = db.execute("SELECT chat_id FROM telegram_allowed ORDER BY chat_id").fetchall()
-        return "Usuarios autorizados: " + str(len(rows)) + "\n" + ("\n".join(row[0] for row in rows[:150]) or "Ninguno adicional.") + ("\nLista limitada a 150 IDs." if len(rows)>150 else "")
+    if command in ("/usuarios", "/invitados"):
+        try:
+            page = max(1, int(question.strip() or "1"))
+        except ValueError:
+            return "Uso: /usuarios [número de página]"
+        rows = db.execute("""SELECT a.chat_id, p.first_name, p.last_name, p.username,
+                                    p.last_seen_at,
+                                    CASE WHEN s.chat_id IS NULL THEN 0 ELSE 1 END
+                             FROM telegram_allowed AS a
+                             LEFT JOIN telegram_user_profiles AS p ON p.chat_id=a.chat_id
+                             LEFT JOIN telegram_subscribers AS s ON s.chat_id=a.chat_id
+                             WHERE a.chat_id<>?
+                             ORDER BY COALESCE(NULLIF(p.first_name,''), NULLIF(p.username,''), a.chat_id) COLLATE NOCASE,
+                                      p.last_name COLLATE NOCASE, a.chat_id""",
+                          (OWNER_ID,)).fetchall()
+        page_size = 15
+        page_count = max(1, (len(rows) + page_size - 1) // page_size)
+        page = min(page, page_count)
+        start = (page - 1) * page_size
+        end = min(start + page_size, len(rows))
+        for profile_index in range(start, end):
+            row = rows[profile_index]
+            if not any(row[1:4]):
+                try:
+                    response = session.get(TELEGRAM_BASE + TOKEN + "/getChat",
+                                           params={"chat_id": row[0]}, timeout=5)
+                    payload = response.json()
+                    if response.ok and payload.get("ok"):
+                        chat = payload.get("result") or {}
+                        record_user_profile(db, row[0], chat, seen=False)
+                        rows[profile_index] = (row[0], chat.get("first_name", ""),
+                                               chat.get("last_name", ""), chat.get("username", ""),
+                                               0, row[5])
+                except (requests.RequestException, ValueError, TypeError):
+                    log.debug("Could not refresh Telegram user profile")
+        lines = ["👥 USUARIOS AUTORIZADOS: " + str(len(rows)), "Página " + str(page) + "/" + str(page_count)]
+        for index, row in enumerate(rows[start:start + page_size], start + 1):
+            name = " ".join(part for part in (row[1], row[2]) if part) or "Nombre pendiente"
+            handle = "@" + row[3] if row[3] else "sin @usuario"
+            status = "🔔 recibe señales" if row[5] else "⏸ no recibe avisos"
+            last_seen = (datetime.fromtimestamp(int(row[4]), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                         if row[4] else "actividad sin registrar")
+            lines.append(str(index) + ". " + name + " · " + handle + "\n   " + status + " · ID: " + str(row[0]) + " · última actividad: " + last_seen)
+        if not rows:
+            lines.append("No hay usuarios adicionales autorizados.")
+        elif any(not row[1] and not row[2] and not row[3] for row in rows):
+            lines.append("Los nombres pendientes aparecerán cuando esos usuarios vuelvan a escribir /start al bot.")
+        if page < page_count:
+            lines.append("Siguiente página: /usuarios " + str(page + 1))
+        if page > 1:
+            lines.append("Página anterior: /usuarios " + str(page - 1))
+        return "\n".join(lines)
     target = question.strip()
     if not valid_private_id(target):
         return "Usa " + command + " seguido del ID numérico de Telegram."
@@ -502,7 +570,8 @@ def help_text(is_owner=False):
                       "/invitar — generar enlace de un solo uso (24 horas)",
                       "/autorizar ID — autorizar un usuario",
                       "/expulsar ID — quitar acceso",
-                      "/invitados — ver IDs autorizados",
+                      "/usuarios — ver usuarios con nombre, @usuario, ID y estado",
+                      "/invitados — consultar usuarios autorizados",
                       "/cancelarinvitaciones — anular enlaces pendientes"])
     lines.extend([
         "/pregunta tu pregunta — consultar la IA con datos actuales",
@@ -569,6 +638,8 @@ def process_updates(db):
             if is_private_chat and valid_private_id(chat_id) and sender_id == chat_id and isinstance(text, str) and text.strip():
                 command = text.strip().split(None, 1)[0].split("@", 1)[0].lower()
                 question = text.strip().split(None, 1)[1] if len(text.strip().split(None, 1)) > 1 else ""
+                if allowed(db, chat_id):
+                    record_user_profile(db, chat_id, message.get("from") or {})
                 sensitive_request = (
                     _asks_for_credentials(text)
                     or _asks_about_bot_internals(text)
@@ -576,12 +647,13 @@ def process_updates(db):
                 )
                 if command == "/start" and question and not allowed(db, chat_id):
                     if redeem_invite(db, chat_id, question):
+                        record_user_profile(db, chat_id, message.get("from") or {})
                         reply = "✅ Invitación aceptada. Recibirás las señales. Usa /ayuda para ver los comandos."
                     else:
                         reply = "Invitación inválida, usada o vencida. Pide una nueva al administrador."
                 elif not allowed(db, chat_id):
                     reply = "🔒 Rafa es privado. Solicita una invitación al administrador."
-                elif command in ("/invitar", "/autorizar", "/expulsar", "/invitados", "/cancelarinvitaciones"):
+                elif command in ("/invitar", "/autorizar", "/expulsar", "/usuarios", "/invitados", "/cancelarinvitaciones"):
                     reply = access_admin(db, command, question) if is_owner else "Solo el administrador puede gestionar el acceso."
                 elif _asks_for_credentials(text):
                     reply = "No comparto contraseñas, claves API ni tokens por Telegram. Usa la configuración segura del servicio para gestionarlos."
