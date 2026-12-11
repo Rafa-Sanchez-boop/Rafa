@@ -4351,8 +4351,8 @@ def monitor_streak_combo_signals(db, now, open_btc, open_eth):
         activated=now
     if not done:
         n=db.execute("SELECT COUNT(*) FROM streak_combo_observations").fetchone()[0]
-        message=("🧪 ESTUDIO APARTE BTC + ETH · 72 HORAS COMPLETADAS\\n"
-                 f"Cierres oficiales emparejados: {n}.\\n"
+        message=("🧪 ESTUDIO APARTE BTC + ETH · 72 HORAS COMPLETADAS\n"
+                 f"Cierres oficiales emparejados: {n}.\n"
                  "Activa desde ahora la evaluación separada BTC UP + ETH DOWN con rachas y velas cerradas. "
                  "Solo avisará con al menos 3 casos previos y apoyo suavizado de 70% o más. "
                  "Es experimental; no ejecuta operaciones.")
@@ -4389,10 +4389,10 @@ def monitor_streak_combo_signals(db, now, open_btc, open_eth):
             key=str(mb.get("ticker"))+"|"+str(me.get("ticker"))
             if db.execute("SELECT 1 FROM streak_combo_signals WHERE combo_key=?",(key,)).fetchone(): continue
             sig=f"BTC {bd}×{bn} / ETH {ed}×{en}; BTC candles UP and ETH candles DOWN"
-            msg=("🧭 SEÑAL APARTE · POSIBLE BTC UP + ETH DOWN\\n"
-                 f"Rachas previas: BTC {bd} × {bn} · ETH {ed} × {en}.\\n"
-                 f"Velas cerradas (5 min): BTC UP ({bc['green']}/5 verdes) · ETH DOWN ({ec['red']}/5 rojas).\\n"
-                 f"Historial comparable: {hits}/{n} cierres BTC UP + ETH DOWN; apoyo suavizado {rate:.0%}.\\n"
+            msg=("🧭 SEÑAL APARTE · POSIBLE BTC UP + ETH DOWN\n"
+                 f"Rachas previas: BTC {bd} × {bn} · ETH {ed} × {en}.\n"
+                 f"Velas cerradas (5 min): BTC UP ({bc['green']}/5 verdes) · ETH DOWN ({ec['red']}/5 rojas).\n"
+                 f"Historial comparable: {hits}/{n} cierres BTC UP + ETH DOWN; apoyo suavizado {rate:.0%}.\n"
                  "Experimental; Kalshi aún no confirmó el cierre y no garantiza el resultado.")
             if notify(msg,db=db,broadcast=False):
                 db.execute("""INSERT INTO streak_combo_signals
