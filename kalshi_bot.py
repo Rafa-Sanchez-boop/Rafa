@@ -4177,6 +4177,10 @@ def monitor_combo_divergence(db, btc_market, eth_market, now):
         db.execute("INSERT OR IGNORE INTO kalshi_combo_divergence_alerts (combo_key,candidate_since,sent_at) VALUES (?,?,NULL)",
                    (combo_key, candidate_since))
         return
+    if row[0] is None:
+        db.execute("UPDATE kalshi_combo_divergence_alerts SET candidate_since=? WHERE combo_key=?",
+                   (now, combo_key))
+        return
     if now-candidate_since < COMBO_DIVERGENCE_CONFIRM_SECONDS:
         return
     message = (
