@@ -397,7 +397,8 @@ def kraken_nearest_level_projection(now, direction, projection):
         else:
             levels = [level for level in lows if level < current]
             level = max(levels) if levels else None
-            recent_floor = min(lows) if lows else None            floor_gap = current - recent_floor if recent_floor is not None else None
+            recent_floor = min(lows) if lows else None
+            floor_gap = current - recent_floor if recent_floor is not None else None
             if floor_gap is not None and floor_gap <= current * Decimal("0.0001"):
                 log.info("Skipping DOWN projection: BTC has touched recent support %s", recent_floor)
                 return current, current
@@ -796,7 +797,8 @@ def record_kalshi_15m_chart(db, now):
     arrow = direction_label(direction)
     close_label = datetime.fromtimestamp(close_time, timezone.utc).strftime("%H:%M UTC")
     message = (
-        "📊 KALSHI BTC 15M · resultados oficiales\n"        f"🟥 DOWN | 🟩 UP · antiguo → reciente\n{chart}\n"
+        "📊 KALSHI BTC 15M · resultados oficiales\n"
+        f"🟥 DOWN | 🟩 UP · antiguo → reciente\n{chart}\n"
         f"Últimas 4: DOWN {down_4} · UP {up_4}\n"
         f"Últimas 16: DOWN {down_16} · UP {up_16}\n"
         f"Racha actual: {arrow} × {streak}\n"
@@ -1195,7 +1197,8 @@ def learned_direction(db, market, asset, now, phase):
 def maybe_train_adaptive_model(db, now):
     """Retrain from a rolling seven-day window as fresh official outcomes arrive."""
     window_start = now - ADAPTIVE_TRAIN_WINDOW_SECONDS
-    eligible = """FROM kalshi_prediction_feedback        WHERE status='evaluated' AND source='bot_forecast' AND model_features IS NOT NULL
+    eligible = """FROM kalshi_prediction_feedback
+        WHERE status='evaluated' AND source='bot_forecast' AND model_features IS NOT NULL
           AND actual_direction IN ('UP','DOWN')"""
     recent_count = db.execute(
         "SELECT COUNT(*) " + eligible + " AND issued_at>=? AND issued_at<?",
@@ -1594,7 +1597,8 @@ def historical_reversal_forecast(db, direction, now):
     if matched < 10:
         return None, (
             f"Historial de apertura insuficiente para estimar el giro "
-            f"(n={matched}; se requieren 10 recorridos comparables).")    rate = reversals/matched
+            f"(n={matched}; se requieren 10 recorridos comparables).")
+    rate = reversals/matched
     if rate < 0.60 or not reversal_minutes:
         return None, (
             f"El historial no muestra un giro consistente en esta dirección "
@@ -1993,7 +1997,8 @@ def learned_signal(db, market, now):
     ticker = market.get("ticker", "")
     if not ticker or not ticker.startswith(SERIES + "-"):
         return
-    if db.execute("SELECT 1 FROM kalshi_only_alerts WHERE ticker=? LIMIT 1",                  (ticker,)).fetchone():
+    if db.execute("SELECT 1 FROM kalshi_only_alerts WHERE ticker=? LIMIT 1",
+                  (ticker,)).fetchone():
         return
     q = quote(market)
     if q is None:
@@ -2392,7 +2397,8 @@ def recent_kalshi_trade_flow(ticker, now):
         elif book_side == "ask":
             action = "sell"
         count = dec(trade.get("count_fp", trade.get("count", 0)))
-        if outcome not in ("yes", "no") or count is None or count <= 0:            continue
+        if outcome not in ("yes", "no") or count is None or count <= 0:
+            continue
         if action == "buy":
             if outcome == "yes":
                 up_buys += count
@@ -2791,7 +2797,8 @@ def signal(db, m, now, phase, kraken_direction=None):
             (f"kalshi-cycle:{ticker}:{phase}",ticker,phase,direction,now,close_at,
              str(start) if start is not None else None,
              str(first_target) if first_target is not None else None,
-             "pending","bot_forecast",BOT_VERSION,RULES_SNAPSHOT,             json.dumps(model_features, separators=(",", ":"))
+             "pending","bot_forecast",BOT_VERSION,RULES_SNAPSHOT,
+             json.dumps(model_features, separators=(",", ":"))
              if model_features is not None else None))
         db.execute("INSERT OR IGNORE INTO rafa_close_estimates (id,estimated) VALUES (?,?)",
                    (f"kalshi-cycle:{ticker}:{phase}",
@@ -3190,7 +3197,8 @@ def maybe_adapt_combo_weights(db, now):
         if len(examples) < COMBO_TRAIN_MIN_LEGS:
             log.info("Combo %s weights unchanged: %d/%d settled feature records needed",
                      asset, len(examples), COMBO_TRAIN_MIN_LEGS)
-            continue        split = max(1, int(len(examples)*0.70))
+            continue
+        split = max(1, int(len(examples)*0.70))
         train_rows, validation_rows = examples[:split], examples[split:]
         if len(validation_rows) < 6:
             log.info("Combo %s weights unchanged: too few held-out examples", asset)
@@ -3589,7 +3597,8 @@ def sync_dashboard(db, now, force=False):
     db.execute("""INSERT INTO telegram_state(key,value) VALUES ('dashboard_sync_attempt',?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (str(now),))
     db.commit()
-    try:        payload = dashboard_snapshot(db, now)
+    try:
+        payload = dashboard_snapshot(db, now)
         max_payload_bytes = 256 * 1024
         payload_bytes = json.dumps(
             payload, ensure_ascii=True, separators=(",", ":")
@@ -3988,7 +3997,8 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
             COMBO_MIN_SETTLED, COMBO_MIN_JOINT_ACCURACY*100)
         return
     btc_move_label = "Subida" if btc_leg["direction"] == "UP" else "Bajada"
-    eth_move_label = "Subida" if eth_leg["direction"] == "UP" else "Bajada"    eth_eta = max(0, int(eth_leg["eta_seconds"]))
+    eth_move_label = "Subida" if eth_leg["direction"] == "UP" else "Bajada"
+    eth_eta = max(0, int(eth_leg["eta_seconds"]))
     eth_eta_label = f"{eth_eta//60:02d}:{eth_eta%60:02d}"
     projection_horizon = min(max(0, int(remaining)), 300)
     projection_horizon_label = f"{projection_horizon//60:02d}:{projection_horizon%60:02d}"
@@ -4246,7 +4256,7 @@ def monitor_combo_divergence(db, btc_market, eth_market, now):
 
 
 def ensure_streak_combo_study_tables(db, now):
-    """Create an isolated 72-hour streak/candle study and its separate alert log."""
+    """Create the isolated 72-hour streak/candle study and alert log."""
     db.execute("""CREATE TABLE IF NOT EXISTS streak_combo_study (
         id INTEGER PRIMARY KEY CHECK(id=1), started_at REAL NOT NULL,
         ends_at REAL NOT NULL, activated_at REAL, completion_notified INTEGER NOT NULL DEFAULT 0
@@ -4257,198 +4267,137 @@ def ensure_streak_combo_study_tables(db, now):
         btc_streak_direction TEXT, btc_streak_length INTEGER NOT NULL,
         eth_streak_direction TEXT, eth_streak_length INTEGER NOT NULL,
         btc_candle_bias TEXT NOT NULL, eth_candle_bias TEXT NOT NULL,
-        btc_candle_json TEXT NOT NULL, eth_candle_json TEXT NOT NULL,
-        observed_at REAL NOT NULL
+        btc_candle_json TEXT NOT NULL, eth_candle_json TEXT NOT NULL, observed_at REAL NOT NULL
     )""")
     db.execute("""CREATE TABLE IF NOT EXISTS streak_combo_signals (
         combo_key TEXT PRIMARY KEY, sent_at REAL NOT NULL, signature TEXT NOT NULL,
         sample_count INTEGER NOT NULL, target_hits INTEGER NOT NULL, rate REAL NOT NULL
     )""")
-    row = db.execute("SELECT started_at,ends_at,activated_at,completion_notified FROM streak_combo_study WHERE id=1").fetchone()
+    row=db.execute("SELECT started_at,ends_at,activated_at,completion_notified FROM streak_combo_study WHERE id=1").fetchone()
     if row is None:
-        db.execute("INSERT INTO streak_combo_study(id,started_at,ends_at) VALUES (1,?,?)",
-                   (now, now+72*3600))
-        row = (now, now+72*3600, None, 0)
+        db.execute("INSERT INTO streak_combo_study(id,started_at,ends_at) VALUES(1,?,?)",(now,now+72*3600))
+        row=(now,now+72*3600,None,0)
     return row
 
 
-def _streak_combo_history(db, asset, before_time):
-    """Return the direction and length of the immediately preceding official Kalshi run."""
-    if asset == "BTC":
-        rows = db.execute("""SELECT close_time,direction FROM kalshi_15m_outcomes
-            WHERE close_time<? AND direction IN ('UP','DOWN')
-            ORDER BY close_time DESC LIMIT 100""", (int(before_time),)).fetchall()
-        parsed = [(float(t), str(d).upper()) for t,d in rows]
+def streak_combo_run(db, asset, before_time):
+    """Read the immediately preceding consecutive official settlement run."""
+    if asset=="BTC":
+        rows=db.execute("""SELECT close_time,direction FROM kalshi_15m_outcomes
+            WHERE close_time<? AND direction IN ('UP','DOWN') ORDER BY close_time DESC LIMIT 100""",
+            (int(before_time),)).fetchall()
+        parsed=[(float(t),str(d).upper()) for t,d in rows]
     else:
-        rows = db.execute("""SELECT observed_at,result FROM kalshi_only_results
-            WHERE observed_at<? AND result IN ('yes','no')
-            ORDER BY observed_at DESC LIMIT 100""", (float(before_time),)).fetchall()
-        parsed = [(float(t), "UP" if str(r).lower()=="yes" else "DOWN") for t,r in rows]
-    if not parsed:
-        return None, 0
-    direction = parsed[0][1]
-    count = 0
-    previous_time = float(before_time)
-    for settled_at, item_direction in parsed:
-        gap = previous_time-settled_at
-        if gap < 840 or gap > 960 or item_direction != direction:
-            break
-        count += 1
-        previous_time = settled_at
-    return direction, count
+        rows=db.execute("""SELECT observed_at,result FROM kalshi_only_results
+            WHERE observed_at<? AND result IN ('yes','no') ORDER BY observed_at DESC LIMIT 100""",
+            (float(before_time),)).fetchall()
+        parsed=[(float(t),"UP" if str(r).lower()=="yes" else "DOWN") for t,r in rows]
+    if not parsed: return None,0
+    direction=parsed[0][1]; count=0; previous=float(before_time)
+    for settled_at,item_direction in parsed:
+        if previous-settled_at<840 or previous-settled_at>960 or item_direction!=direction: break
+        count+=1; previous=settled_at
+    return direction,count
 
 
-def _streak_combo_band(length):
-    if length <= 0:
-        return "0"
-    if length == 1:
-        return "1"
-    if length <= 3:
-        return "2-3"
-    if length <= 5:
-        return "4-5"
-    return "6+"
+def streak_combo_band(length):
+    return "0" if length<=0 else "1" if length==1 else "2-3" if length<=3 else "4-5" if length<=5 else "6+"
 
 
-def _streak_combo_candle_features(candles, opened_at, ended_at):
-    """Summarize five fully closed one-minute candles without using an unfinished bar."""
-    bars = [bar for bar in candles
-            if opened_at <= bar.get("time", -1) and bar.get("time", 0)+60 <= ended_at]
-    bars = bars[-5:]
-    if len(bars) < 5:
-        return {"bias": "MIXED", "green": 0, "red": 0, "return_pct": None}
-    green = sum(bar["close"] > bar["open"] for bar in bars)
-    red = sum(bar["close"] < bar["open"] for bar in bars)
-    first, last = bars[0]["open"], bars[-1]["close"]
-    change = float((last-first)/first*100) if first else 0.0
-    bias = "UP" if green >= 4 and change > 0 else "DOWN" if red >= 4 and change < 0 else "MIXED"
-    return {"bias": bias, "green": green, "red": red, "return_pct": round(change, 5)}
+def streak_combo_candles(candles, opened_at, ended_at):
+    bars=[b for b in candles if opened_at<=b.get("time",-1) and b.get("time",0)+60<=ended_at][-5:]
+    if len(bars)<5: return {"bias":"MIXED","green":0,"red":0,"return_pct":None}
+    green=sum(b["close"]>b["open"] for b in bars); red=sum(b["close"]<b["open"] for b in bars)
+    first,last=bars[0]["open"],bars[-1]["close"]
+    change=float((last-first)/first*100) if first else 0.0
+    bias="UP" if green>=4 and change>0 else "DOWN" if red>=4 and change<0 else "MIXED"
+    return {"bias":bias,"green":green,"red":red,"return_pct":round(change,5)}
 
 
 def record_streak_combo_settlements(db, now):
-    """Pair confirmed BTC/ETH settlements during the study and save prior runs plus closed candles."""
-    started_at, ends_at, activated_at, completion_notified = ensure_streak_combo_study_tables(db, now)
-    if now > ends_at:
-        return
-    pending = db.execute("""SELECT close_time,ticker,direction FROM kalshi_15m_outcomes
-        WHERE close_time>=? AND close_time<=? ORDER BY close_time""",
-        (int(started_at), int(now))).fetchall()
-    missing = [row for row in pending if not db.execute(
-        "SELECT 1 FROM streak_combo_observations WHERE close_time=?", (row[0],)).fetchone()]
-    if not missing:
-        return
-    candles_btc, candles_eth = _combo_pattern_candles(now)
-    if candles_btc is None or candles_eth is None:
-        return
-    for close_time, btc_ticker, btc_direction in missing:
-        eth = db.execute("""SELECT ticker,result FROM kalshi_only_results
-            WHERE ABS(observed_at-?)<=3 AND result IN ('yes','no')
-            ORDER BY ABS(observed_at-?) LIMIT 1""",
-            (close_time, close_time)).fetchone()
-        if not eth:
-            continue
-        eth_ticker, eth_result = eth
-        eth_direction = "UP" if str(eth_result).lower()=="yes" else "DOWN"
-        opened_at = float(close_time)-900
-        btc_streak_dir, btc_streak_len = _streak_combo_history(db, "BTC", opened_at)
-        eth_streak_dir, eth_streak_len = _streak_combo_history(db, "ETH", opened_at)
-        btc_candle = _streak_combo_candle_features(candles_btc, opened_at, close_time)
-        eth_candle = _streak_combo_candle_features(candles_eth, opened_at, close_time)
+    """Pair official BTC/ETH closings and store preceding runs plus closed candles."""
+    started,ends,activated,done=ensure_streak_combo_study_tables(db,now)
+    if now>ends: return
+    rows=db.execute("""SELECT close_time,ticker,direction FROM kalshi_15m_outcomes
+        WHERE close_time>=? AND close_time<=? ORDER BY close_time""",(int(started),int(now))).fetchall()
+    missing=[r for r in rows if not db.execute("SELECT 1 FROM streak_combo_observations WHERE close_time=?",(r[0],)).fetchone()]
+    if not missing: return
+    btc_bars,eth_bars=_combo_pattern_candles(now)
+    if btc_bars is None or eth_bars is None: return
+    for close,ticker_btc,direction_btc in missing:
+        eth=db.execute("""SELECT ticker,result FROM kalshi_only_results
+            WHERE ABS(observed_at-?)<=3 AND result IN ('yes','no') ORDER BY ABS(observed_at-?) LIMIT 1""",
+            (close,close)).fetchone()
+        if not eth: continue
+        ticker_eth,result_eth=eth; direction_eth="UP" if str(result_eth).lower()=="yes" else "DOWN"
+        opened=float(close)-900
+        bd,bn=streak_combo_run(db,"BTC",opened); ed,en=streak_combo_run(db,"ETH",opened)
+        bc=streak_combo_candles(btc_bars,opened,close); ec=streak_combo_candles(eth_bars,opened,close)
         db.execute("""INSERT OR IGNORE INTO streak_combo_observations
             (close_time,btc_ticker,eth_ticker,btc_direction,eth_direction,
              btc_streak_direction,btc_streak_length,eth_streak_direction,eth_streak_length,
              btc_candle_bias,eth_candle_bias,btc_candle_json,eth_candle_json,observed_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (int(close_time), btc_ticker, eth_ticker, str(btc_direction).upper(), eth_direction,
-             btc_streak_dir, btc_streak_len, eth_streak_dir, eth_streak_len,
-             btc_candle["bias"], eth_candle["bias"],
-             json.dumps(btc_candle, separators=(",",":")),
-             json.dumps(eth_candle, separators=(",",":")), now))
+            (int(close),ticker_btc,ticker_eth,str(direction_btc).upper(),direction_eth,bd,bn,ed,en,
+             bc["bias"],ec["bias"],json.dumps(bc,separators=(",",":")),json.dumps(ec,separators=(",",":")),now))
 
 
 def monitor_streak_combo_signals(db, now, open_btc, open_eth):
-    """Send a distinct owner-only BTC UP + ETH DOWN signal after 72h of shadow learning."""
-    started_at, ends_at, activated_at, completion_notified = ensure_streak_combo_study_tables(db, now)
-    if now < ends_at:
-        return
-    if activated_at is None:
-        db.execute("UPDATE streak_combo_study SET activated_at=? WHERE id=1", (now,))
-        activated_at = now
-    if not completion_notified:
-        count = db.execute("SELECT COUNT(*) FROM streak_combo_observations").fetchone()[0]
-        message = (
-            "🧪 ESTUDIO APARTE DE RACHAS BTC + ETH · 72 HORAS COMPLETADAS\n"
-            f"Cierres BTC/ETH emparejados y confirmados: {count}.\n"
-            "Desde ahora evalúo por separado el combo BTC UP + ETH DOWN usando "
-            "rachas previas y velas cerradas. Solo avisaré si una misma configuración "
-            "aparece al menos 3 veces y respalda el combo en al menos 70% de los casos. "
-            "Es una señal experimental; no ejecuta operaciones."
-        )
-        if notify(message, db=db, broadcast=False):
+    """After 72 hours, issue only a distinct owner alert backed by repeated streak/candle cases."""
+    started,ends,activated,done=ensure_streak_combo_study_tables(db,now)
+    if now<ends: return
+    if activated is None:
+        db.execute("UPDATE streak_combo_study SET activated_at=? WHERE id=1",(now,))
+        activated=now
+    if not done:
+        n=db.execute("SELECT COUNT(*) FROM streak_combo_observations").fetchone()[0]
+        message=("🧪 ESTUDIO APARTE BTC + ETH · 72 HORAS COMPLETADAS\\n"
+                 f"Cierres oficiales emparejados: {n}.\\n"
+                 "Activa desde ahora la evaluación separada BTC UP + ETH DOWN con rachas y velas cerradas. "
+                 "Solo avisará con al menos 3 casos previos y apoyo suavizado de 70% o más. "
+                 "Es experimental; no ejecuta operaciones.")
+        if notify(message,db=db,broadcast=False):
             db.execute("UPDATE streak_combo_study SET completion_notified=1 WHERE id=1")
         return
-    last_check = db.execute("SELECT value FROM telegram_state WHERE key='streak_combo_last_check'").fetchone()
-    if last_check and now-float(last_check[0]) < 20:
-        return
-    db.execute("""INSERT INTO telegram_state(key,value) VALUES ('streak_combo_last_check',?)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (str(now),))
-    candles_btc, candles_eth = _combo_pattern_candles(now)
-    if candles_btc is None or candles_eth is None:
-        return
-    for btc_market in open_btc:
-        btc_close, btc_open = ts(btc_market.get("close_time")), ts(btc_market.get("open_time"))
-        if btc_close is None or btc_open is None or not 60 <= btc_close-now <= 300:
-            continue
-        for eth_market in open_eth:
-            eth_close, eth_open = ts(eth_market.get("close_time")), ts(eth_market.get("open_time"))
-            if (eth_close is None or eth_open is None or abs(btc_close-eth_close)>2
-                    or not 60 <= eth_close-now <= 300):
-                continue
-            btc_streak_dir, btc_streak_len = _streak_combo_history(db, "BTC", btc_open-1)
-            eth_streak_dir, eth_streak_len = _streak_combo_history(db, "ETH", eth_open-1)
-            btc_candle = _streak_combo_candle_features(candles_btc, btc_open, now)
-            eth_candle = _streak_combo_candle_features(candles_eth, eth_open, now)
-            if (btc_candle["bias"] != "UP" or eth_candle["bias"] != "DOWN"
-                    or not btc_streak_len or not eth_streak_len):
-                continue
-            filters = (btc_streak_dir, _streak_combo_band(btc_streak_len),
-                       eth_streak_dir, _streak_combo_band(eth_streak_len),
-                       btc_candle["bias"], eth_candle["bias"])
-            rows = db.execute("""SELECT btc_direction,eth_direction FROM streak_combo_observations
+    last=db.execute("SELECT value FROM telegram_state WHERE key='streak_combo_last_check'").fetchone()
+    if last and now-float(last[0])<20: return
+    db.execute("""INSERT INTO telegram_state(key,value) VALUES('streak_combo_last_check',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value""",(str(now),))
+    btc_bars,eth_bars=_combo_pattern_candles(now)
+    if btc_bars is None or eth_bars is None: return
+    for mb in open_btc:
+        btc_open,btc_close=ts(mb.get("open_time")),ts(mb.get("close_time"))
+        if btc_open is None or btc_close is None or not 60<=btc_close-now<=300: continue
+        for me in open_eth:
+            eth_open,eth_close=ts(me.get("open_time")),ts(me.get("close_time"))
+            if eth_open is None or eth_close is None or abs(btc_close-eth_close)>2: continue
+            if not 60<=eth_close-now<=300: continue
+            bd,bn=streak_combo_run(db,"BTC",btc_open-1); ed,en=streak_combo_run(db,"ETH",eth_open-1)
+            bc=streak_combo_candles(btc_bars,btc_open,now); ec=streak_combo_candles(eth_bars,eth_open,now)
+            if not bn or not en or bc["bias"]!="UP" or ec["bias"]!="DOWN": continue
+            params=(bd,streak_combo_band(bn),ed,streak_combo_band(en),"UP","DOWN")
+            rows=db.execute("""SELECT btc_direction,eth_direction FROM streak_combo_observations
                 WHERE btc_streak_direction=? AND
-                      (CASE WHEN btc_streak_length=1 THEN '1'
-                            WHEN btc_streak_length BETWEEN 2 AND 3 THEN '2-3'
-                            WHEN btc_streak_length BETWEEN 4 AND 5 THEN '4-5' ELSE '6+' END)=?
-                  AND eth_streak_direction=? AND
-                      (CASE WHEN eth_streak_length=1 THEN '1'
-                            WHEN eth_streak_length BETWEEN 2 AND 3 THEN '2-3'
-                            WHEN eth_streak_length BETWEEN 4 AND 5 THEN '4-5' ELSE '6+' END)=?
-                  AND btc_candle_bias=? AND eth_candle_bias=?""", filters).fetchall()
-            sample_count = len(rows)
-            hits = sum(b=="UP" and e=="DOWN" for b,e in rows)
-            rate = (hits+1)/(sample_count+2) if sample_count else 0
-            if sample_count < 3 or hits < 3 or rate < 0.70:
-                continue
-            combo_key = str(btc_market.get("ticker"))+"|"+str(eth_market.get("ticker"))
-            if db.execute("SELECT 1 FROM streak_combo_signals WHERE combo_key=?", (combo_key,)).fetchone():
-                continue
-            signature = (f"BTC {btc_streak_dir}×{btc_streak_len} / ETH "
-                         f"{eth_streak_dir}×{eth_streak_len}; velas BTC UP y ETH DOWN")
-            message = (
-                "🧭 SEÑAL APARTE · POSIBLE BTC UP + ETH DOWN\n"
-                f"Rachas previas: BTC {btc_streak_dir} × {btc_streak_len} · "
-                f"ETH {eth_streak_dir} × {eth_streak_len}.\n"
-                f"Velas cerradas (últimos 5 min): BTC UP ({btc_candle['green']}/5 verdes) · "
-                f"ETH DOWN ({eth_candle['red']}/5 rojas).\n"
-                f"Historial de esta configuración: {hits}/{sample_count} combos "
-                f"BTC UP + ETH DOWN; apoyo suavizado {rate:.0%}.\n"
-                "Experimental; Kalshi aún no confirmó el cierre y la señal no garantiza resultado."
-            )
-            if notify(message, db=db, broadcast=False):
+                (CASE WHEN btc_streak_length=1 THEN '1' WHEN btc_streak_length BETWEEN 2 AND 3 THEN '2-3'
+                 WHEN btc_streak_length BETWEEN 4 AND 5 THEN '4-5' ELSE '6+' END)=?
+                AND eth_streak_direction=? AND
+                (CASE WHEN eth_streak_length=1 THEN '1' WHEN eth_streak_length BETWEEN 2 AND 3 THEN '2-3'
+                 WHEN eth_streak_length BETWEEN 4 AND 5 THEN '4-5' ELSE '6+' END)=?
+                AND btc_candle_bias=? AND eth_candle_bias=?""",params).fetchall()
+            n=len(rows); hits=sum(b=="UP" and e=="DOWN" for b,e in rows); rate=(hits+1)/(n+2) if n else 0
+            if n<3 or hits<3 or rate<0.70: continue
+            key=str(mb.get("ticker"))+"|"+str(me.get("ticker"))
+            if db.execute("SELECT 1 FROM streak_combo_signals WHERE combo_key=?",(key,)).fetchone(): continue
+            sig=f"BTC {bd}×{bn} / ETH {ed}×{en}; BTC candles UP and ETH candles DOWN"
+            msg=("🧭 SEÑAL APARTE · POSIBLE BTC UP + ETH DOWN\\n"
+                 f"Rachas previas: BTC {bd} × {bn} · ETH {ed} × {en}.\\n"
+                 f"Velas cerradas (5 min): BTC UP ({bc['green']}/5 verdes) · ETH DOWN ({ec['red']}/5 rojas).\\n"
+                 f"Historial comparable: {hits}/{n} cierres BTC UP + ETH DOWN; apoyo suavizado {rate:.0%}.\\n"
+                 "Experimental; Kalshi aún no confirmó el cierre y no garantiza el resultado.")
+            if notify(msg,db=db,broadcast=False):
                 db.execute("""INSERT INTO streak_combo_signals
-                    (combo_key,sent_at,signature,sample_count,target_hits,rate)
-                    VALUES (?,?,?,?,?,?)""",
-                    (combo_key, now, signature, sample_count, hits, rate))
+                    (combo_key,sent_at,signature,sample_count,target_hits,rate) VALUES(?,?,?,?,?,?)""",
+                    (key,now,sig,n,hits,rate))
 
 def scan(predictions_enabled=True):
     global last_results_check
