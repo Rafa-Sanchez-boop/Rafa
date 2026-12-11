@@ -22,7 +22,6 @@ SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
 COMBO_DIVERGENCE_ALERT_ENABLED = True
 COMBO_DIVERGENCE_CONFIRM_SECONDS = 10
-COMBO_DIVERGENCE_MIN_3M_MOVE = Decimal("0.0004")
 OPENING_REVIEW_SECONDS = 20
 OPENING_IMPULSE_ENABLED = False  # Legacy opening signal remains paused.
 EARLY_ENTRY_MIN_MOVE = Decimal("0.015")
@@ -77,7 +76,7 @@ RULES_SNAPSHOT = json.dumps({
     "owner_operation_recommendation": {"enabled": True, "phase": "MID_5M", "min_score": OWNER_OPERATION_MIN_SCORE, "min_direction_accuracy": OWNER_OPERATION_MIN_ACCURACY, "min_samples": OWNER_OPERATION_MIN_SAMPLES, "min_price_edge_before_fees": str(OWNER_OPERATION_MIN_EDGE), "max_zero_crossings": OWNER_OPERATION_MAX_CROSSINGS, "recipient": "owner_only", "automatic_orders": False},
     "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project the likely opposite-side move from live momentum; possible or confirmed reversal status uses two consecutive Kalshi quotes. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
-    "btc_up_eth_down_divergence_alert": {"enabled": COMBO_DIVERGENCE_ALERT_ENABLED, "owner_only": True, "confirmation_seconds": COMBO_DIVERGENCE_CONFIRM_SECONDS, "minimum_3m_spot_move": str(COMBO_DIVERGENCE_MIN_3M_MOVE), "rule": "Independent 1m candle patterns: BTC bullish local-high breakout and spot above its Kalshi strike; ETH failed rebound/lower high and bearish support break with spot below its strike. Candidate must hold before one owner-only alert per paired contract."},
+    "btc_up_eth_down_divergence_alert": {"enabled": COMBO_DIVERGENCE_ALERT_ENABLED, "owner_only": True, "confirmation_seconds": COMBO_DIVERGENCE_CONFIRM_SECONDS, "candle_interval": "1m", "btc_pattern": "strong green close above prior five candle highs", "eth_pattern": "lower rebound high, at least two red candles in three, close below local support", "rule": "Independent 1m candle patterns: BTC bullish local-high breakout and spot above its Kalshi strike; ETH failed rebound/lower high and bearish support break with spot below its strike. Candidate must hold before one owner-only alert per paired contract."},
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
