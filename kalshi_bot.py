@@ -1841,6 +1841,98 @@ def kalshi_target_accuracy(db):
     return wins, total-wins, total
 
 
+
+def ensure_kalshi_reversal_confirmation_trial(db):
+    """Persist an owner-only parallel confirmation test without changing live alerts."""
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_confirmation_trial_state (
+        ticker TEXT PRIMARY KEY, candidate_direction TEXT, candidate_since REAL,
+        last_seen REAL, sample_count INTEGER NOT NULL DEFAULT 0,
+        alerts_sent INTEGER NOT NULL DEFAULT 0, last_alerted_direction TEXT
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_reversal_confirmation_trial_events (
+        ticker TEXT NOT NULL, direction TEXT NOT NULL, sent_at REAL NOT NULL,
+        close_at REAL NOT NULL, yes_mid REAL NOT NULL, candle_open REAL,
+        candle_close REAL, actual_direction TEXT, target_reached INTEGER,
+        correct INTEGER, evaluated_at REAL,
+        PRIMARY KEY(ticker,direction)
+    )""")
+
+
+def monitor_kalshi_reversal_confirmation_trial(db, market, now, opened_at, close_at, signal):
+    """Test an extra 30s/three-read/closed-candle gate privately alongside the existing alert."""
+    ensure_kalshi_reversal_confirmation_trial(db)
+    ticker=market.get("ticker","")
+    if not ticker or opened_at is None or close_at is None:
+        return
+    row=db.execute("""SELECT candidate_direction,candidate_since,last_seen,sample_count,
+        alerts_sent,last_alerted_direction FROM kalshi_reversal_confirmation_trial_state
+        WHERE ticker=?""",(ticker,)).fetchone()
+    if signal is None:
+        if row and row[2] is not None and now-float(row[2])>12:
+            db.execute("""UPDATE kalshi_reversal_confirmation_trial_state
+                SET candidate_direction=NULL,candidate_since=NULL,sample_count=0 WHERE ticker=?""",(ticker,))
+        return
+    direction=signal["direction"]
+    if row is None or row[0]!=direction or row[2] is None or now-float(row[2])>12:
+        candidate_since=now; sample_count=1
+        alerts_sent=int(row[4]) if row else 0
+        last_alerted=row[5] if row else None
+        db.execute("""INSERT INTO kalshi_reversal_confirmation_trial_state
+            (ticker,candidate_direction,candidate_since,last_seen,sample_count,alerts_sent,last_alerted_direction)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(ticker) DO UPDATE SET candidate_direction=excluded.candidate_direction,
+            candidate_since=excluded.candidate_since,last_seen=excluded.last_seen,
+            sample_count=excluded.sample_count""",
+            (ticker,direction,candidate_since,now,sample_count,alerts_sent,last_alerted))
+        return
+    candidate_since=float(row[1]) if row[1] is not None else now
+    sample_count=int(row[3])+(1 if now-float(row[2])>=4 else 0)
+    db.execute("""UPDATE kalshi_reversal_confirmation_trial_state
+        SET last_seen=?,sample_count=? WHERE ticker=?""",(now,sample_count,ticker))
+    alerts_sent=int(row[4]); last_alerted=row[5]
+    if sample_count<3 or now-candidate_since<30 or alerts_sent>=2 or last_alerted==direction:
+        return
+    # Use the latest fully closed BTC 1m candle inside this contract.
+    btc_bars,_eth_bars=_combo_pattern_candles(now)
+    if btc_bars is None:
+        return
+    bars=[bar for bar in btc_bars if opened_at<=bar["time"] and bar["time"]+60<=now
+          and bar["time"]>=now-180]
+    if not bars:
+        return
+    candle=bars[-1]
+    candle_range=max(candle["high"]-candle["low"],Decimal("0.00000001"))
+    body_ratio=abs(candle["close"]-candle["open"])/candle_range
+    candle_direction=("UP" if candle["close"]>candle["open"] else
+                      "DOWN" if candle["close"]<candle["open"] else None)
+    if candle_direction!=direction or body_ratio<Decimal("0.30"):
+        return
+    current_yes=signal["current_yes"]
+    current_down=Decimal("1")-current_yes
+    current_side=signal["current_probability"]
+    eta=int(signal["seconds_to_target"])
+    eta_label=f"{eta//60:02d}:{eta%60:02d}"
+    title="GIRO CONFIRMADO" if alerts_sent else "MOVIMIENTO CONFIRMADO"
+    message=(
+        f"🧪 BTC 15M · PRUEBA DE CONFIRMACIÓN · {title} HACIA 70% {direction}\n"
+        f"🧾 Contrato: {ticker}\n"
+        f"⏳ Proyección sostenida {int(now-candidate_since)} s · {sample_count} lecturas\n"
+        f"🕯️ Vela BTC 1m cerrada: {direction} · cuerpo {body_ratio:.0%} del rango\n"
+        f"📊 Kalshi ahora: UP {current_yes:.0%} · DOWN {current_down:.0%}\n"
+        f"🎯 {direction}: {current_side:.0%} → posible 70% · ETA {eta_label}\n"
+        "Esta es una prueba paralela privada; las alertas actuales siguen funcionando."
+    )
+    if not notify(message,db=db,broadcast=False):
+        return
+    db.execute("""INSERT OR IGNORE INTO kalshi_reversal_confirmation_trial_events
+        (ticker,direction,sent_at,close_at,yes_mid,candle_open,candle_close)
+        VALUES (?,?,?,?,?,?,?)""",
+        (ticker,direction,now,close_at,float(current_yes),float(candle["open"]),float(candle["close"])))
+    db.execute("""UPDATE kalshi_reversal_confirmation_trial_state
+        SET alerts_sent=alerts_sent+1,last_alerted_direction=? WHERE ticker=?""",(direction,ticker))
+    log.info("Separate reversal confirmation trial sent: %s %s after %d reads/%ds",
+             ticker,direction,sample_count,int(now-candidate_since))
+
 def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
     """Send one early target notice per direction when Kalshi trends toward 70%."""
     ticker = market.get("ticker", "")
@@ -1848,6 +1940,8 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
         return
     signal = kalshi_probability_target_signal(
         db, ticker, opened_at, now, close_at)
+    monitor_kalshi_reversal_confirmation_trial(
+        db, market, now, opened_at, close_at, signal)
     if signal is None:
         return
 
@@ -3323,6 +3417,7 @@ def check_results(db, now):
     # Include shadow combo candidates so they can be calibrated against official settlements.
     ensure_combo_forecast_table(db)
     ensure_kalshi_reversal_alert_events(db)
+    ensure_kalshi_reversal_confirmation_trial(db)
     db.execute("""CREATE TABLE IF NOT EXISTS mid5m_experiment_predictions
         (ticker TEXT PRIMARY KEY, issued_at REAL NOT NULL,
          baseline_direction TEXT NOT NULL, trial_direction TEXT NOT NULL,
@@ -3333,6 +3428,7 @@ def check_results(db, now):
             UNION SELECT btc_ticker AS ticker FROM kalshi_combo_forecasts
             UNION SELECT eth_ticker AS ticker FROM kalshi_combo_forecasts
             UNION SELECT ticker FROM kalshi_reversal_alert_events
+            UNION SELECT ticker FROM kalshi_reversal_confirmation_trial_events
         ) WHERE ticker NOT IN (SELECT ticker FROM kalshi_only_results)""").fetchall()
     for (ticker,) in rows[-30:]:
         payload = get_json("/markets/" + ticker)
@@ -3411,6 +3507,31 @@ def check_results(db, now):
                 f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} "
                 f"({accuracy:.0%} de señales que llegaron al 70%).",
                 db=db, broadcast=True)
+        trial_rows=db.execute("""SELECT direction,sent_at,close_at FROM kalshi_reversal_confirmation_trial_events
+            WHERE ticker=? AND evaluated_at IS NULL""",(ticker,)).fetchall()
+        for trial_direction,trial_sent,trial_close in trial_rows:
+            threshold=">= 0.70" if trial_direction=="UP" else "<= 0.30"
+            trial_reached=db.execute(
+                f"""SELECT 1 FROM kalshi_only_samples WHERE ticker=? AND observed_at>=? AND observed_at<=?
+                    AND CAST(yes_mid AS REAL) {threshold} LIMIT 1""",
+                (ticker,trial_sent,trial_close)).fetchone() is not None
+            trial_actual="UP" if result=="yes" else "DOWN"
+            trial_correct=int(trial_direction==trial_actual)
+            db.execute("""UPDATE kalshi_reversal_confirmation_trial_events
+                SET actual_direction=?,target_reached=?,correct=?,evaluated_at=?
+                WHERE ticker=? AND direction=? AND evaluated_at IS NULL""",
+                (trial_actual,int(trial_reached),trial_correct,now,ticker,trial_direction))
+            tally=db.execute("""SELECT COUNT(*),COALESCE(SUM(target_reached),0),COALESCE(SUM(correct),0)
+                FROM kalshi_reversal_confirmation_trial_events WHERE evaluated_at IS NOT NULL""").fetchone()
+            total_trial,target_hits,close_hits=tally
+            notify(
+                f"🧪 RESULTADO · PRUEBA ALERTA CONFIRMADA BTC 70%\\n"
+                f"🧾 {ticker} · prueba {trial_direction}\\n"
+                f"🏁 {'✅ Llegó al 70%' if trial_reached else '❌ No llegó al 70%'} · "
+                f"{'✅ cerró '+trial_actual if trial_correct else '❌ cerró '+trial_actual}\\n"
+                f"📊 Prueba acumulada: {target_hits}/{total_trial} llegaron al 70% · "
+                f"{close_hits}/{total_trial} coincidieron con el cierre.",
+                db=db,broadcast=False)
         predictions = db.execute("""SELECT phase, direction FROM kalshi_only_alerts
             WHERE ticker=?""", (ticker,)).fetchall()
         for phase, direction in predictions:
