@@ -20,6 +20,9 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
+COMBO_DIVERGENCE_ALERT_ENABLED = True
+COMBO_DIVERGENCE_CONFIRM_SECONDS = 10
+COMBO_DIVERGENCE_MIN_3M_MOVE = Decimal("0.0004")
 OPENING_REVIEW_SECONDS = 20
 OPENING_IMPULSE_ENABLED = False  # Legacy opening signal remains paused.
 EARLY_ENTRY_MIN_MOVE = Decimal("0.015")
@@ -74,6 +77,7 @@ RULES_SNAPSHOT = json.dumps({
     "owner_operation_recommendation": {"enabled": True, "phase": "MID_5M", "min_score": OWNER_OPERATION_MIN_SCORE, "min_direction_accuracy": OWNER_OPERATION_MIN_ACCURACY, "min_samples": OWNER_OPERATION_MIN_SAMPLES, "min_price_edge_before_fees": str(OWNER_OPERATION_MIN_EDGE), "max_zero_crossings": OWNER_OPERATION_MAX_CROSSINGS, "recipient": "owner_only", "automatic_orders": False},
     "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project the likely opposite-side move from live momentum; possible or confirmed reversal status uses two consecutive Kalshi quotes. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
+    "btc_up_eth_down_divergence_alert": {"enabled": COMBO_DIVERGENCE_ALERT_ENABLED, "owner_only": True, "confirmation_seconds": COMBO_DIVERGENCE_CONFIRM_SECONDS, "minimum_3m_spot_move": str(COMBO_DIVERGENCE_MIN_3M_MOVE), "rule": "BTC spot above Kalshi floor_strike and rising over 3m while ETH spot remains below its floor_strike and falling over 3m; candidate must hold continuously before one owner-only alert per paired contract."},
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
@@ -4103,6 +4107,93 @@ def daily_bot_schedule(now=None):
     return "active", local_now
 
 
+def ensure_combo_divergence_alert_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_divergence_alerts (
+        combo_key TEXT PRIMARY KEY,
+        candidate_since REAL,
+        sent_at REAL
+    )""")
+
+
+def _combo_divergence_leg(samples, now, opened, strike, direction):
+    """Measure a fresh three-minute spot move against a contract's strike."""
+    if strike is None or strike <= 0:
+        return None
+    fresh = [(float(t), price) for t, price in samples
+             if opened <= t <= now and now-t <= 15 and price is not None]
+    history = [(float(t), price) for t, price in samples
+               if opened <= t <= now and price is not None]
+    if len(fresh) < 1 or len(history) < 4:
+        return None
+    current_time, current = fresh[-1]
+    refs = [(t, price) for t, price in history if t <= now-180]
+    if current_time > now or not refs:
+        return None
+    prior_time, prior = refs[-1]
+    if now-prior_time > 220 or prior <= 0:
+        return None
+    move = (current-prior)/prior
+    if direction == "UP":
+        matched = current > strike and move >= COMBO_DIVERGENCE_MIN_3M_MOVE
+    else:
+        matched = current < strike and move <= -COMBO_DIVERGENCE_MIN_3M_MOVE
+    return {"matched": matched, "current": current, "strike": strike,
+            "move": move, "prior": prior}
+
+
+def monitor_combo_divergence(db, btc_market, eth_market, now):
+    """Owner-only, preliminary BTC UP + ETH DOWN divergence alert."""
+    if not COMBO_DIVERGENCE_ALERT_ENABLED:
+        return
+    btc_open = ts(btc_market.get("open_time"))
+    eth_open = ts(eth_market.get("open_time"))
+    btc_close = ts(btc_market.get("close_time"))
+    eth_close = ts(eth_market.get("close_time"))
+    if (None in (btc_open, eth_open, btc_close, eth_close)
+            or abs(btc_close-eth_close) > 2
+            or abs((btc_close-btc_open)-900) > 60
+            or abs((eth_close-eth_open)-900) > 60
+            or now-min(btc_open, eth_open) < 180
+            or min(btc_close, eth_close)-now < 60):
+        return
+    btc_strike = dec(btc_market.get("floor_strike"))
+    eth_strike = dec(eth_market.get("floor_strike"))
+    btc = _combo_divergence_leg(kraken_samples, now, btc_open, btc_strike, "UP")
+    eth = _combo_divergence_leg(eth_kraken_samples, now, eth_open, eth_strike, "DOWN")
+    combo_key = str(btc_market.get("ticker")) + "|" + str(eth_market.get("ticker"))
+    ensure_combo_divergence_alert_table(db)
+    row = db.execute("SELECT candidate_since,sent_at FROM kalshi_combo_divergence_alerts WHERE combo_key=?",
+                     (combo_key,)).fetchone()
+    if row and row[1] is not None:
+        return
+    matched = btc is not None and eth is not None and btc["matched"] and eth["matched"]
+    if not matched:
+        if row and row[0] is not None:
+            db.execute("UPDATE kalshi_combo_divergence_alerts SET candidate_since=NULL WHERE combo_key=?",
+                       (combo_key,))
+        return
+    candidate_since = float(row[0]) if row and row[0] is not None else now
+    if row is None:
+        db.execute("INSERT OR IGNORE INTO kalshi_combo_divergence_alerts (combo_key,candidate_since,sent_at) VALUES (?,?,NULL)",
+                   (combo_key, candidate_since))
+        return
+    if now-candidate_since < COMBO_DIVERGENCE_CONFIRM_SECONDS:
+        return
+    message = (
+        "🔎 PATRÓN APARTE · POSIBLE BTC UP + ETH DOWN\n"
+        f"BTC: spot {btc['current']:,.2f} sobre strike {btc['strike']:,.2f}; "
+        f"movimiento 3m +{btc['move']*100:.3f}%.\n"
+        f"ETH: spot {eth['current']:,.2f} bajo strike {eth['strike']:,.2f}; "
+        f"movimiento 3m {eth['move']*100:.3f}%.\n"
+        "La divergencia se sostuvo durante la confirmación. Patrón preliminar (n=1), "
+        "basado en spot Kraken y referencias del contrato Kalshi; no confirma el cierre."
+    )
+    if notify(message, db=db, broadcast=False):
+        db.execute("UPDATE kalshi_combo_divergence_alerts SET sent_at=? WHERE combo_key=?",
+                   (now, combo_key))
+        log.info("Owner-only BTC UP + ETH DOWN divergence alert: %s", combo_key)
+
+
 def scan(predictions_enabled=True):
     global last_results_check
     payload = get_json("/markets", {"series_ticker": SERIES, "status": "open", "limit": 100})
@@ -4167,6 +4258,7 @@ def scan(predictions_enabled=True):
                 eth_close = ts(eth_market.get("close_time"))
                 if (predictions_enabled and btc_close is not None and eth_close is not None
                         and abs(btc_close-eth_close) <= 2):
+                    monitor_combo_divergence(db, btc_market, eth_market, now)
                     send_btc_eth_combo(db, btc_market, eth_market, now)
         if now - last_results_check >= 60:
             check_results(db, now)
