@@ -4284,18 +4284,22 @@ def streak_combo_run(db, asset, before_time):
     """Read the immediately preceding consecutive official settlement run."""
     if asset=="BTC":
         rows=db.execute("""SELECT close_time,direction FROM kalshi_15m_outcomes
-            WHERE close_time<? AND direction IN ('UP','DOWN') ORDER BY close_time DESC LIMIT 100""",
-            (int(before_time),)).fetchall()
+            WHERE close_time<=? AND direction IN ('UP','DOWN') ORDER BY close_time DESC LIMIT 100""",
+            (int(before_time+5),)).fetchall()
         parsed=[(float(t),str(d).upper()) for t,d in rows]
     else:
         rows=db.execute("""SELECT observed_at,result FROM kalshi_only_results
-            WHERE observed_at<? AND result IN ('yes','no') ORDER BY observed_at DESC LIMIT 100""",
-            (float(before_time),)).fetchall()
+            WHERE observed_at<=? AND result IN ('yes','no') ORDER BY observed_at DESC LIMIT 100""",
+            (float(before_time+5),)).fetchall()
         parsed=[(float(t),"UP" if str(r).lower()=="yes" else "DOWN") for t,r in rows]
     if not parsed: return None,0
-    direction=parsed[0][1]; count=0; previous=float(before_time)
+    direction=parsed[0][1]; count=0; previous=None
     for settled_at,item_direction in parsed:
-        if previous-settled_at<840 or previous-settled_at>960 or item_direction!=direction: break
+        if item_direction!=direction: break
+        if previous is None:
+            if abs(settled_at-before_time)>5: break
+        elif previous-settled_at<840 or previous-settled_at>960:
+            break
         count+=1; previous=settled_at
     return direction,count
 
