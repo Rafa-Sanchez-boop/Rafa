@@ -77,7 +77,7 @@ RULES_SNAPSHOT = json.dumps({
     "owner_operation_recommendation": {"enabled": True, "phase": "MID_5M", "min_score": OWNER_OPERATION_MIN_SCORE, "min_direction_accuracy": OWNER_OPERATION_MIN_ACCURACY, "min_samples": OWNER_OPERATION_MIN_SAMPLES, "min_price_edge_before_fees": str(OWNER_OPERATION_MIN_EDGE), "max_zero_crossings": OWNER_OPERATION_MAX_CROSSINGS, "recipient": "owner_only", "automatic_orders": False},
     "opening_prediction_rule": "Standalone early-entry alerts use short-term Kalshi YES acceleration with Kraken spot confirmation when available. Reversal alerts project the likely opposite-side move from live momentum; possible or confirmed reversal status uses two consecutive Kalshi quotes. The 100% label means the reversal was observed, not a win probability. Reversal alerts show no accuracy score; combo rules are separate.",
     "combo_rule_version": COMBO_RULE_VERSION,
-    "btc_up_eth_down_divergence_alert": {"enabled": COMBO_DIVERGENCE_ALERT_ENABLED, "owner_only": True, "confirmation_seconds": COMBO_DIVERGENCE_CONFIRM_SECONDS, "minimum_3m_spot_move": str(COMBO_DIVERGENCE_MIN_3M_MOVE), "rule": "BTC spot above Kalshi floor_strike and rising over 3m while ETH spot remains below its floor_strike and falling over 3m; candidate must hold continuously before one owner-only alert per paired contract."},
+    "btc_up_eth_down_divergence_alert": {"enabled": COMBO_DIVERGENCE_ALERT_ENABLED, "owner_only": True, "confirmation_seconds": COMBO_DIVERGENCE_CONFIRM_SECONDS, "minimum_3m_spot_move": str(COMBO_DIVERGENCE_MIN_3M_MOVE), "rule": "Independent 1m candle patterns: BTC bullish local-high breakout and spot above its Kalshi strike; ETH failed rebound/lower high and bearish support break with spot below its strike. Candidate must hold before one owner-only alert per paired contract."},
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
@@ -99,6 +99,7 @@ kraken_samples = []
 kraken_last_quote = None
 eth_kraken_samples = []
 eth_kraken_last_quote = None
+combo_candles_cache = None
 eth_kraken_5m_snapshot = None
 btc_cycle_context_cache = None
 btc_opening_context_cache = None
@@ -4115,34 +4116,84 @@ def ensure_combo_divergence_alert_table(db):
     )""")
 
 
-def _combo_divergence_leg(samples, now, opened, strike, direction):
-    """Measure a fresh three-minute spot move against a contract's strike."""
-    if strike is None or strike <= 0:
+def _combo_pattern_candles(now):
+    """Cache one-minute Kraken candles briefly so the BTC and ETH patterns stay independent."""
+    global combo_candles_cache
+    if combo_candles_cache and now-combo_candles_cache[0] < 20:
+        return combo_candles_cache[1], combo_candles_cache[2]
+    result = []
+    for pair in ("XBTUSD", "XETHZUSD"):
+        try:
+            response = http.get(KRAKEN_URL.replace("/Ticker", "/OHLC"),
+                                params={"pair": pair, "interval": 1}, timeout=8)
+            response.raise_for_status()
+            payload = response.json()
+            values = payload.get("result") or {}
+            key = next((name for name in values if name != "last"), None)
+            raw = values.get(key, []) if key else []
+            candles = []
+            for row in raw:
+                if len(row) < 7:
+                    continue
+                opened, op, high, low, close = (
+                    float(row[0]), dec(row[1]), dec(row[2]), dec(row[3]), dec(row[4]))
+                if None not in (op, high, low, close):
+                    candles.append({"time": opened, "open": op, "high": high,
+                                    "low": low, "close": close})
+            result.append(candles)
+        except (requests.RequestException, ValueError, KeyError, IndexError,
+                TypeError, StopIteration):
+            log.debug("Could not refresh one-minute %s candles for combo pattern", pair)
+            return None, None
+    combo_candles_cache = (now, result[0], result[1])
+    return result[0], result[1]
+
+
+def _combo_candle_pattern(candles, opened, now, strike, direction, live):
+    """Match a candle setup using only that asset's own one-minute OHLC."""
+    if strike is None or strike <= 0 or live is None:
         return None
-    fresh = [(float(t), price) for t, price in samples
-             if opened <= t <= now and now-t <= 15 and price is not None]
-    history = [(float(t), price) for t, price in samples
-               if opened <= t <= now and price is not None]
-    if len(fresh) < 1 or len(history) < 4:
+    bars = [bar for bar in candles
+            if opened <= bar["time"] and bar["time"]+60 <= now-3]
+    if len(bars) < 7:
         return None
-    current_time, current = fresh[-1]
-    refs = [(t, price) for t, price in history if t <= now-180]
-    if current_time > now or not refs:
-        return None
-    prior_time, prior = refs[-1]
-    if now-prior_time > 220 or prior <= 0:
-        return None
-    move = (current-prior)/prior
+    last = bars[-1]
+    candle_range = max(last["high"]-last["low"], Decimal("0.00000001"))
+    body_ratio = abs(last["close"]-last["open"])/candle_range
+    close_position = (last["close"]-last["low"])/candle_range
     if direction == "UP":
-        matched = current > strike and move >= COMBO_DIVERGENCE_MIN_3M_MOVE
-    else:
-        matched = current < strike and move <= -COMBO_DIVERGENCE_MIN_3M_MOVE
-    return {"matched": matched, "current": current, "strike": strike,
-            "move": move, "prior": prior}
+        prior = bars[-6:-1]
+        local_high = max(bar["high"] for bar in prior)
+        breakout = (last["close"] > local_high and last["close"] > last["open"]
+                    and body_ratio >= Decimal("0.45")
+                    and close_position >= Decimal("0.70"))
+        matched = breakout and live > strike
+        return {"matched": matched, "close": last["close"], "level": local_high,
+                "body_ratio": body_ratio, "move": (live-strike)/strike,
+                "description": "vela verde fuerte rompe máximo local"}
+    swing = bars[-7:-3]
+    recent = bars[-3:]
+    swing_high = max(bar["high"] for bar in swing)
+    recent_high = max(bar["high"] for bar in recent)
+    red_count = sum(bar["close"] < bar["open"] for bar in recent)
+    support = min(bar["low"] for bar in recent[:2])
+    rejection = recent_high < swing_high and red_count >= 2 and last["close"] < support
+    matched = rejection and live < strike
+    return {"matched": matched, "close": last["close"], "level": support,
+            "body_ratio": body_ratio, "move": (live-strike)/strike,
+            "description": "rebote rechazado y ruptura bajista del soporte"}
+
+
+def ensure_combo_divergence_alert_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_divergence_alerts (
+        combo_key TEXT PRIMARY KEY,
+        candidate_since REAL,
+        sent_at REAL
+    )""")
 
 
 def monitor_combo_divergence(db, btc_market, eth_market, now):
-    """Owner-only, preliminary BTC UP + ETH DOWN divergence alert."""
+    """Owner-only, preliminary BTC bullish-breakout + ETH bearish-rejection alert."""
     if not COMBO_DIVERGENCE_ALERT_ENABLED:
         return
     btc_open = ts(btc_market.get("open_time"))
@@ -4158,8 +4209,13 @@ def monitor_combo_divergence(db, btc_market, eth_market, now):
         return
     btc_strike = dec(btc_market.get("floor_strike"))
     eth_strike = dec(eth_market.get("floor_strike"))
-    btc = _combo_divergence_leg(kraken_samples, now, btc_open, btc_strike, "UP")
-    eth = _combo_divergence_leg(eth_kraken_samples, now, eth_open, eth_strike, "DOWN")
+    btc_now = kraken_last_quote[1] if kraken_last_quote and now-kraken_last_quote[0] <= 15 else None
+    eth_now = eth_kraken_last_quote[1] if eth_kraken_last_quote and now-eth_kraken_last_quote[0] <= 15 else None
+    btc_candles, eth_candles = _combo_pattern_candles(now)
+    if btc_candles is None or eth_candles is None:
+        return
+    btc = _combo_candle_pattern(btc_candles, btc_open, now, btc_strike, "UP", btc_now)
+    eth = _combo_candle_pattern(eth_candles, eth_open, now, eth_strike, "DOWN", eth_now)
     combo_key = str(btc_market.get("ticker")) + "|" + str(eth_market.get("ticker"))
     ensure_combo_divergence_alert_table(db)
     row = db.execute("SELECT candidate_since,sent_at FROM kalshi_combo_divergence_alerts WHERE combo_key=?",
@@ -4184,18 +4240,19 @@ def monitor_combo_divergence(db, btc_market, eth_market, now):
     if now-candidate_since < COMBO_DIVERGENCE_CONFIRM_SECONDS:
         return
     message = (
-        "🔎 PATRÓN APARTE · POSIBLE BTC UP + ETH DOWN\n"
-        f"BTC: spot {btc['current']:,.2f} sobre strike {btc['strike']:,.2f}; "
-        f"movimiento 3m +{btc['move']*100:.3f}%.\n"
-        f"ETH: spot {eth['current']:,.2f} bajo strike {eth['strike']:,.2f}; "
-        f"movimiento 3m {eth['move']*100:.3f}%.\n"
-        "La divergencia se sostuvo durante la confirmación. Patrón preliminar (n=1), "
-        "basado en spot Kraken y referencias del contrato Kalshi; no confirma el cierre."
+        "🔎 PATRÓN APARTE · POSIBLE BTC UP + ETH DOWN\\n"
+        f"BTC, sus propias velas: {btc['description']}; cierre {btc['close']:,.2f} "
+        f"sobre nivel {btc['level']:,.2f}.\\n"
+        f"ETH, sus propias velas: {eth['description']}; cierre {eth['close']:,.2f} "
+        f"bajo soporte {eth['level']:,.2f}.\\n"
+        f"Spot vs strike: BTC {btc['move']*100:+.3f}% · ETH {eth['move']*100:+.3f}%.\\n"
+        "Kalshi confirmó dos cierres consecutivos recientes BTC UP + ETH DOWN (n=2). "
+        "Muestra preliminar; velas Kraken no garantizan el cierre oficial RTI."
     )
     if notify(message, db=db, broadcast=False):
         db.execute("UPDATE kalshi_combo_divergence_alerts SET sent_at=? WHERE combo_key=?",
                    (now, combo_key))
-        log.info("Owner-only BTC UP + ETH DOWN divergence alert: %s", combo_key)
+        log.info("Owner-only BTC UP + ETH DOWN separate-candle alert: %s", combo_key)
 
 
 def scan(predictions_enabled=True):
