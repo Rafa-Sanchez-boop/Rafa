@@ -3053,6 +3053,17 @@ def ensure_combo_learning_tables(db):
          pattern_accuracy REAL NOT NULL, baseline_accuracy REAL NOT NULL,
          decision TEXT NOT NULL,
          PRIMARY KEY(asset,combo_version,pattern_key,failure_stage))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_cross_pattern_examples
+        (combo_key TEXT PRIMARY KEY, pattern_key TEXT NOT NULL,
+         combo_version TEXT NOT NULL, issued_at REAL NOT NULL,
+         settled_at REAL NOT NULL, btc_actual TEXT NOT NULL, eth_actual TEXT NOT NULL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_combo_cross_pattern_examples
+        ON kalshi_combo_cross_pattern_examples(combo_version,pattern_key)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_cross_pattern_alerts
+        (combo_key TEXT PRIMARY KEY, pattern_key TEXT NOT NULL,
+         predicted_btc TEXT NOT NULL, predicted_eth TEXT NOT NULL,
+         sample_count INTEGER NOT NULL, matching_count INTEGER NOT NULL,
+         accuracy REAL NOT NULL, sent_at REAL NOT NULL)""")
     defaults = json.dumps(COMBO_DEFAULT_WEIGHTS, separators=(",", ":"), sort_keys=True)
     for asset in ("BTC", "ETH"):
         db.execute("""INSERT OR IGNORE INTO kalshi_combo_learning_state
@@ -3349,6 +3360,106 @@ def ensure_combo_forecast_table(db):
             ADD COLUMN combo_version TEXT NOT NULL DEFAULT 'legacy'""")
     ensure_combo_learning_tables(db)
 
+def _combo_cross_pattern_key(btc_direction, eth_direction, btc_components, eth_components):
+    btc = _combo_pattern_signature("BTC", btc_direction, btc_components)
+    eth = _combo_pattern_signature("ETH", eth_direction, eth_components)
+    return btc + "||" + eth
+
+
+def record_combo_cross_pattern_example(db, combo_key, now):
+    row = db.execute("""SELECT c.combo_version,c.issued_at,c.btc_ticker,c.eth_ticker,
+            b.result,e.result
+        FROM kalshi_combo_forecasts c
+        JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+        JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+        WHERE c.combo_key=? AND b.result IN ('yes','no') AND e.result IN ('yes','no')""",
+        (combo_key,)).fetchone()
+    if not row:
+        return
+    version, issued_at, _, _, btc_result, eth_result = row
+    features = {}
+    for asset in ("BTC", "ETH"):
+        feature = db.execute("""SELECT direction,components_json
+            FROM kalshi_combo_leg_features
+            WHERE combo_key=? AND asset=?""", (combo_key, asset)).fetchone()
+        if not feature:
+            return
+        try:
+            features[asset] = (feature[0], json.loads(feature[1]))
+        except (TypeError, ValueError):
+            return
+    pattern_key = _combo_cross_pattern_key(
+        features["BTC"][0], features["ETH"][0],
+        features["BTC"][1], features["ETH"][1])
+    db.execute("""INSERT OR IGNORE INTO kalshi_combo_cross_pattern_examples
+        (combo_key,pattern_key,combo_version,issued_at,settled_at,btc_actual,eth_actual)
+        VALUES (?,?,?,?,?,?,?)""",
+        (combo_key, pattern_key, version, float(issued_at), now,
+         "UP" if btc_result == "yes" else "DOWN",
+         "UP" if eth_result == "yes" else "DOWN"))
+
+
+def backfill_combo_cross_pattern_examples(db, now):
+    rows = db.execute("""SELECT c.combo_key
+        FROM kalshi_combo_forecasts c
+        JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+        JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+        JOIN kalshi_combo_leg_features fb ON fb.combo_key=c.combo_key AND fb.asset='BTC'
+        JOIN kalshi_combo_leg_features fe ON fe.combo_key=c.combo_key AND fe.asset='ETH'
+        LEFT JOIN kalshi_combo_cross_pattern_examples x ON x.combo_key=c.combo_key
+        WHERE x.combo_key IS NULL AND b.result IN ('yes','no') AND e.result IN ('yes','no')
+        ORDER BY c.close_at,c.combo_key""").fetchall()
+    for (combo_key,) in rows:
+        record_combo_cross_pattern_example(db, combo_key, now)
+
+
+def maybe_send_combo_cross_pattern_alert(db, combo_key, btc_leg, eth_leg, now):
+    ensure_combo_learning_tables(db)
+    if db.execute("SELECT 1 FROM kalshi_combo_cross_pattern_alerts WHERE combo_key=?",
+                  (combo_key,)).fetchone():
+        return
+    btc_components, eth_components = btc_leg.get("components"), eth_leg.get("components")
+    if not btc_components or not eth_components:
+        return
+    pattern_key = _combo_cross_pattern_key(
+        btc_leg["direction"], eth_leg["direction"], btc_components, eth_components)
+    settled = db.execute("""SELECT btc_actual,eth_actual
+        FROM kalshi_combo_cross_pattern_examples
+        WHERE combo_version=? AND pattern_key=?""",
+        (COMBO_RULE_VERSION, pattern_key)).fetchall()
+    sample_count = len(settled)
+    if sample_count < 10:
+        return
+    counts = {}
+    for btc_actual, eth_actual in settled:
+        pair = (btc_actual, eth_actual)
+        counts[pair] = counts.get(pair, 0) + 1
+    candidates = [(pair, count) for pair, count in counts.items()
+                  if pair in (("UP", "DOWN"), ("DOWN", "UP"))
+                  and count / sample_count >= 0.60]
+    if not candidates:
+        return
+    (btc_target, eth_target), matching_count = max(candidates, key=lambda item: item[1])
+    accuracy = matching_count / sample_count
+    message = (
+        "🧠 PATRÓN CRUZADO REPETIDO · ALERTA APARTE\n"
+        f"BTC {direction_label(btc_target)} · ETH {direction_label(eth_target)}\n"
+        f"Se repitió en {matching_count} de {sample_count} casos comparables "
+        f"({accuracy:.0%}).\n"
+        "Basado en cierres oficiales anteriores. Es una alerta experimental; "
+        "no cambia el combo normal ni ejecuta órdenes."
+    )
+    if notify(message, db=db, broadcast=True):
+        db.execute("""INSERT OR IGNORE INTO kalshi_combo_cross_pattern_alerts
+            (combo_key,pattern_key,predicted_btc,predicted_eth,sample_count,
+             matching_count,accuracy,sent_at)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (combo_key, pattern_key, btc_target, eth_target, sample_count,
+             matching_count, accuracy, now))
+        log.info("Cross combo pattern alert sent: %s %s/%s; %d/%d",
+                 combo_key, btc_target, eth_target, matching_count, sample_count)
+
+
 def evaluate_combo_reviews(db, now):
     ensure_combo_forecast_table(db)
     if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
@@ -3363,7 +3474,9 @@ def evaluate_combo_reviews(db, now):
         LEFT JOIN kalshi_combo_reviews r ON r.combo_key=c.combo_key
         WHERE r.combo_key IS NULL AND b.result IN ('yes','no') AND e.result IN ('yes','no')
         ORDER BY c.close_at,c.combo_key""").fetchall()
+    backfill_combo_cross_pattern_examples(db, now)
     for combo_key, btc_ticker, eth_ticker, btc_pred, eth_pred, btc_result, eth_result, alert_sent in pending:
+        record_combo_cross_pattern_example(db, combo_key, now)
         btc_actual = "UP" if btc_result == "yes" else "DOWN"
         eth_actual = "UP" if eth_result == "yes" else "DOWN"
         db.execute("""UPDATE kalshi_prediction_feedback
@@ -3707,7 +3820,17 @@ def dashboard_snapshot(db, now):
         })
     signals.sort(key=lambda item: item.get("time") or "", reverse=True)
     return {"source": "rafa-bot", "generated_at": _dashboard_time(now),
-            "signals": signals, "versions": versions}
+            "signals": signals, "versions": versions,
+            "patternAlerts": [{
+                "time": _dashboard_time(sent_at), "combo": f"BTC {btc} · ETH {eth}",
+                "btc": btc, "eth": eth, "samples": int(sample_count),
+                "matches": int(matching_count), "accuracy": float(accuracy),
+                "kind": "cross_combo_repeated_pattern"
+            } for btc, eth, sample_count, matching_count, accuracy, sent_at in
+                db.execute("""SELECT predicted_btc,predicted_eth,sample_count,
+                    matching_count,accuracy,sent_at
+                    FROM kalshi_combo_cross_pattern_alerts
+                    ORDER BY sent_at DESC LIMIT 20""").fetchall()]}
 
 def sync_dashboard(db, now, force=False):
     if not PANEL_URL or not PANEL_SECRET or not PANEL_SITES_AUTH:
@@ -4061,6 +4184,9 @@ def combo_btc_direction_trial_summary(db):
             f"direcciones acertadas ({hits/len(rows):.0%}) en esta versión.")
 
 def record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, close_at, alert_sent):
+    ensure_combo_learning_tables(db)
+    record_combo_leg_features(db, combo_key, btc_leg, now)
+    record_combo_leg_features(db, combo_key, eth_leg, now)
     db.execute("""INSERT OR IGNORE INTO kalshi_combo_forecasts
         (combo_key,btc_ticker,eth_ticker,issued_at,close_at,
          btc_direction,eth_direction,alert_sent,combo_version)
@@ -4203,6 +4329,7 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
              model_score))
     record_combo_leg_features(db, combo_key, btc_leg, now)
     record_combo_leg_features(db, combo_key, eth_leg, now)
+    maybe_send_combo_cross_pattern_alert(db, combo_key, btc_leg, eth_leg, now)
     for leg in (btc_leg, eth_leg):
         db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
             (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
