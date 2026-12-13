@@ -19,7 +19,11 @@ DB_PATH = os.getenv("DB_PATH", "/var/data/kalshi_bot.sqlite3")
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
-COMBO_WINDOW_SECONDS = 180
+COMBO_WINDOW_SECONDS = 600  # Observe from minute 5; do not issue new entries after minute 10.
+COMBO_MIN_REMAINING_SECONDS = 300
+COMBO_CONFIRMATION_SAMPLES = 4
+COMBO_CONFIRMATION_SECONDS = 15
+COMBO_CONFIRMATION_MIN_PROBABILITY = Decimal("0.60")
 COMBO_DIVERGENCE_ALERT_ENABLED = True
 COMBO_DIVERGENCE_CONFIRM_SECONDS = 10
 OPENING_REVIEW_SECONDS = 20
@@ -43,7 +47,7 @@ OWNER_OPERATION_MIN_ACCURACY = 0.80
 OWNER_OPERATION_MIN_SAMPLES = 30
 OWNER_OPERATION_MIN_EDGE = Decimal("0.10")
 OWNER_OPERATION_MAX_CROSSINGS = 2
-COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-with-independent-yes-trend-v6"
+COMBO_RULE_VERSION = "combo-btc-eth-kalshi-settlement-stable-window-v7"
 COMBO_BTC_DIRECTION_TRIAL_ENABLED = False
 COMBO_REVIEW_INTERVAL_SECONDS = 3 * 60 * 60
 COMBO_REVIEW_MIN_PAIRS = 8
@@ -80,7 +84,8 @@ RULES_SNAPSHOT = json.dumps({
     "combo_btc_direction_trial": "disabled; previous BTC combo direction rule follows Kalshi favorite.",
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
-    "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement.",
+    "combo_rule": "Observe paired BTC/ETH contracts from minute 5 through minute 10. Send only after four distinct consecutive observations spanning at least 15 seconds, with the Kalshi-implied probability of each chosen direction at or above 60%. If the combo is not confirmed by minute 10, skip it. After the entry cutoff, no late combo is sent.",
+    "combo_confirmation": {"samples": COMBO_CONFIRMATION_SAMPLES, "minimum_seconds": COMBO_CONFIRMATION_SECONDS, "minimum_probability_per_asset": str(COMBO_CONFIRMATION_MIN_PROBABILITY), "entry_cutoff_seconds_remaining": COMBO_MIN_REMAINING_SECONDS},
     "combo_quality_gate": "Paused; preserve confidence and settlement data for evaluation without suppressing combo alerts",
     "learning": "Every 3 hours, review combo-only accuracy from official BTC/ETH settlements; after enough examples, fit bounded per-asset weights and keep every accepted version in persistent history",
     "combo_learning_minimums": {"recent_pairs": COMBO_REVIEW_MIN_PAIRS, "training_legs": COMBO_TRAIN_MIN_LEGS, "poor_pair_accuracy": COMBO_POOR_PAIR_ACCURACY},
@@ -98,6 +103,7 @@ kraken_samples = []
 kraken_last_quote = None
 eth_kraken_samples = []
 eth_kraken_last_quote = None
+combo_confirmation_states = {}
 combo_candles_cache = None
 eth_kraken_5m_snapshot = None
 btc_cycle_context_cache = None
@@ -4141,6 +4147,7 @@ def combo_leg(db, market, now, asset):
     )
     return {
         "asset": asset, "ticker": market["ticker"], "direction": direction,
+        "sampled_at": points[-1][0],
         "model_direction": model_direction, "quote_direction": quote_direction,
         "start": start, "target": target, "projected": projected,
         "move_amount": move_amount, "eta_seconds": eta_seconds,
@@ -4196,12 +4203,44 @@ def record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, close_at, alert
          COMBO_RULE_VERSION))
 
 
+def combo_confirmation_ready(combo_key, btc_leg, eth_leg, btc_probability, eth_probability, now):
+    """Require a fresh, uninterrupted run of aligned paired quotes before publishing an entry."""
+    state = combo_confirmation_states.get(combo_key)
+    directions = (btc_leg["direction"], eth_leg["direction"])
+    sample_ids = (btc_leg.get("sampled_at"), eth_leg.get("sampled_at"))
+    minimum = float(COMBO_CONFIRMATION_MIN_PROBABILITY)
+    if (btc_probability < minimum or eth_probability < minimum
+            or not all(isinstance(value, (int, float)) for value in sample_ids)):
+        combo_confirmation_states.pop(combo_key, None)
+        return False, 0, 0.0
+    max_gap = max(12.0, SCAN_SECONDS * 2.5)
+    if (state is None or state["directions"] != directions
+            or now - state["last_observed"] > max_gap):
+        state = {"directions": directions, "first_observed": now,
+                 "last_observed": now, "last_sample_ids": sample_ids,
+                 "observations": 1}
+        combo_confirmation_states[combo_key] = state
+        return False, 1, 0.0
+    if sample_ids == state["last_sample_ids"]:
+        return False, state["observations"], now - state["first_observed"]
+    if sample_ids[0] <= state["last_sample_ids"][0] or sample_ids[1] <= state["last_sample_ids"][1]:
+        return False, state["observations"], now - state["first_observed"]
+    state["observations"] += 1
+    state["last_observed"] = now
+    state["last_sample_ids"] = sample_ids
+    elapsed = now - state["first_observed"]
+    return (state["observations"] >= COMBO_CONFIRMATION_SAMPLES
+            and elapsed >= COMBO_CONFIRMATION_SECONDS,
+            state["observations"], elapsed)
+
+
 def send_btc_eth_combo(db, btc_market, eth_market, now):
     btc_close, eth_close = ts(btc_market.get("close_time")), ts(eth_market.get("close_time"))
     if btc_close is None or eth_close is None or abs(btc_close-eth_close) > 2:
         return
     remaining = btc_close-now
-    if not (0 < remaining <= COMBO_WINDOW_SECONDS):
+    # Collect paired evidence from minute 5 onward, but never issue an entry after minute 10.
+    if not (COMBO_MIN_REMAINING_SECONDS <= remaining <= COMBO_WINDOW_SECONDS):
         return
     ensure_combo_forecast_table(db)
     if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
@@ -4219,6 +4258,14 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
                               else Decimal("1")-btc_leg["yes_mid"])
     eth_market_probability = (eth_leg["yes_mid"] if eth_leg["direction"] == "UP"
                               else Decimal("1")-eth_leg["yes_mid"])
+    stable, stable_samples, stable_seconds = combo_confirmation_ready(
+        combo_key, btc_leg, eth_leg, btc_market_probability, eth_market_probability, now)
+    if not stable:
+        if stable_samples in (1, COMBO_CONFIRMATION_SAMPLES-1):
+            log.info("Combo confirmation building: %s %s/%s · %d/%d fresh paired reads · %.0fs",
+                     combo_key, btc_leg["direction"], eth_leg["direction"],
+                     stable_samples, COMBO_CONFIRMATION_SAMPLES, stable_seconds)
+        return
     if (COMBO_QUALITY_FILTERS_ENABLED and
             (btc_market_probability < COMBO_MIN_MARKET_PROBABILITY
              or eth_market_probability < COMBO_MIN_MARKET_PROBABILITY)):
@@ -4293,8 +4340,9 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
         if eth_leg.get("kraken_price") is not None else ""
     )
     message = (
-        "🧩 COMBO BTC + ETH · ÚLTIMOS 3 MIN\n"
-        f"⏳ Horizonte común de proyección: {projection_horizon_label}\n\n"
+        "🧩 COMBO BTC + ETH · CONFIRMADO ANTES DEL MINUTO 10\n"
+        f"⏳ Horizonte común de proyección: {projection_horizon_label} · proyección de precio limitada a 5 min\n"
+        f"✅ Confirmación: {stable_samples}/{COMBO_CONFIRMATION_SAMPLES} lecturas nuevas en {stable_seconds:.0f} s; Kalshi ≥{float(COMBO_CONFIRMATION_MIN_PROBABILITY)*100:.0f}% por activo.\n\n"
         f"{btc_block}"
         "◆ ETH — CONTRATO KALSHI YES\n"
         f"{eth_kraken_line}"
@@ -4311,7 +4359,7 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
     )
     if not notify(message, db=db, broadcast=True,
                    subscriber_msg=(
-                       f"COMBO · BTC {subscriber_direction_label(btc_leg['direction'])} · "
+                       f"COMBO CONFIRMADO · BTC {subscriber_direction_label(btc_leg['direction'])} · "
                        f"ETH {subscriber_direction_label(eth_leg['direction'])}\n"
                        f"{subscriber_acceptance_line(db, combo=True)}")):
         return
