@@ -935,6 +935,52 @@ def train_adaptive_model(db, now):
             true_down += 1
             hit_down += int(not predicted_up)
     balanced_accuracy = ((hit_up / true_up) + (hit_down / true_down)) / 2
+
+    # Compare the challenger and incumbent on the same chronological holdout.
+    # A fixed 58% floor alone can replace a stronger live model with a weaker one.
+    incumbent_row = db.execute(
+        "SELECT model_json FROM adaptive_models WHERE name='btc_direction'").fetchone()
+    if incumbent_row:
+        try:
+            incumbent = json.loads(incumbent_row[0])
+            old_weights = incumbent["weights"]
+            old_means = incumbent["means"]
+            old_scales = incumbent["scales"]
+            feature_count = len(validation[0][0])
+            incumbent_accuracy = None
+            if (len(old_weights) == feature_count + 1
+                    and len(old_means) == feature_count
+                    and len(old_scales) == feature_count
+                    and all(float(scale) > 0 for scale in old_scales)):
+                old_up = old_down = old_hit_up = old_hit_down = 0
+                for features, label in validation:
+                    old_vector = [1.0] + [
+                        (value - float(mean)) / float(scale)
+                        for value, mean, scale in zip(features, old_means, old_scales)
+                    ]
+                    old_probability = _sigmoid(sum(
+                        float(weight) * value
+                        for weight, value in zip(old_weights, old_vector)))
+                    old_predicted_up = old_probability >= 0.5
+                    if label == 1.0:
+                        old_up += 1
+                        old_hit_up += int(old_predicted_up)
+                    else:
+                        old_down += 1
+                        old_hit_down += int(not old_predicted_up)
+                if old_up and old_down:
+                    incumbent_accuracy = ((old_hit_up / old_up)
+                                          + (old_hit_down / old_down)) / 2
+            if (incumbent_accuracy is not None
+                    and balanced_accuracy < incumbent_accuracy):
+                log.info(
+                    "Adaptive BTC challenger kept out: candidate %.3f < incumbent %.3f "
+                    "on the same validation set",
+                    balanced_accuracy, incumbent_accuracy)
+                return False
+        except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+            log.warning("Adaptive BTC incumbent could not be compared; retaining score floor")
+
     if balanced_accuracy < 0.58:
         log.info("Adaptive model kept previous version; validation balanced accuracy %.3f",
                  balanced_accuracy)
