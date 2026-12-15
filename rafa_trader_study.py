@@ -350,6 +350,14 @@ def openai_response(input_data, tools=None):
         payload["tools"]=tools
     response = SESSION.post("https://api.openai.com/v1/responses",
         headers={"Authorization":"Bearer "+key},json=payload,timeout=90)
+    if not response.ok:
+        code = ""
+        try:
+            candidate = str(response.json().get("error",{}).get("code",""))
+            code = candidate if re.fullmatch(r"[A-Za-z0-9_-]{0,80}",candidate) else ""
+        except (ValueError,TypeError):
+            pass
+        log.warning("Research API rejected request: HTTP %d code=%s",response.status_code,code or "unspecified")
     response.raise_for_status()
     return response_text(response.json())
 
@@ -379,6 +387,31 @@ def discover_studies(db, now):
         db.commit()
     except (requests.RequestException,ValueError,TypeError,KeyError):
         log.warning("Web research unavailable; existing studies kept")
+
+def discover_video_feed(db, now):
+    """Public official channel feed supplies metadata without a YouTube API key."""
+    if not job_due(db,"video_channel_feed",now,21600):
+        return
+    url = "https://www.youtube.com/feeds/videos.xml?channel_id=UCofTOFX4QuhT8OY-3-fFRFw"
+    try:
+        response = SESSION.get(url,timeout=15)
+        response.raise_for_status()
+        if len(response.content)>2_000_000:
+            return
+        root = ET.fromstring(response.content)
+        ns = {"a":"http://www.w3.org/2005/Atom","yt":"http://www.youtube.com/xml/schemas/2015"}
+        for entry in root.findall("a:entry",ns)[:15]:
+            video = entry.findtext("yt:videoId",default="",namespaces=ns)
+            title = entry.findtext("a:title",default="",namespaces=ns)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}",video) or not re.search(
+                r"trading|bitcoin|ethereum|crypto|market|chart|analysis|technical",title,re.I):
+                continue
+            db.execute("INSERT OR IGNORE INTO studies VALUES (?,?,?,?,?,?,?)",
+                ("youtube:"+video,title[:300],"https://www.youtube.com/watch?v="+video,
+                 "video_metadata",now,json.dumps([]),"Fuente pública de Coinbase. Solo metadatos."))
+        db.commit()
+    except (requests.RequestException,ET.ParseError):
+        log.warning("Public video feed unavailable")
 
 def youtube_access_token():
     refresh = os.getenv("RAFA_TRADER_YOUTUBE_REFRESH_TOKEN","")
@@ -687,12 +720,15 @@ def main():
         try:
             update_news(db,now)
             discover_studies(db,now)
+            discover_video_feed(db,now)
             study_youtube(db,now)
             study_local_material(db,now)
             if now-last_market>=60:
                 for asset in SERIES:
                     try:
-                        cache[asset]=(kraken_data(asset),now)
+                        if asset not in cache:
+                            log.info("Study refreshing live market data for %s",asset)
+                        cache[asset]=(kraken_data(asset),time.time())
                     except (requests.RequestException,ValueError,KeyError,StopIteration):
                         log.warning("%s market data unavailable",asset)
                         cache.pop(asset,None)
