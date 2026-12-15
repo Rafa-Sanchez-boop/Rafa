@@ -363,8 +363,15 @@ def openai_response(input_data, tools=None):
 
 def discover_studies(db, now):
     # A bounded search finds sources to study. Search snippets are not video transcripts.
-    if not os.getenv("OPENAI_API_KEY") or not job_due(db,"web_research",now,86400):
+    if not os.getenv("OPENAI_API_KEY"):
         return
+    due = job_due(db,"web_research",now,86400)
+    if not due:
+        last = db.execute("SELECT attempted FROM jobs WHERE name='web_research'").fetchone()
+        found = db.execute("SELECT 1 FROM studies WHERE kind='web_metadata' LIMIT 1").fetchone()
+        # At most one retry after a failed daily search.
+        if found or not last or now-last["attempted"] < 600 or not job_due(db,"web_research_retry",now,86400):
+            return
     try:
         text = openai_response(
             "Busca fuentes públicas recientes sobre estrategias de ruptura y retest para BTC y ETH. "
@@ -375,6 +382,7 @@ def discover_studies(db, now):
             [{"type":"web_search"}])
         match = re.search(r"\[.*\]",text,re.S)
         if not match:
+            log.warning("Web research returned no structured source list")
             return
         for item in json.loads(match.group())[:4]:
             url = str(item.get("url",""))
@@ -385,6 +393,7 @@ def discover_studies(db, now):
             db.execute("INSERT OR IGNORE INTO studies VALUES (?,?,?,?,?,?,?)",
                 (key,title,url,"web_metadata",now,json.dumps([]),str(item.get("hypothesis",""))[:1500]))
         db.commit()
+        log.info("Web research source list processed")
     except (requests.RequestException,ValueError,TypeError,KeyError):
         log.warning("Web research unavailable; existing studies kept")
 
