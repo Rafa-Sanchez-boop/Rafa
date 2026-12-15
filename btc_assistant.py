@@ -51,6 +51,8 @@ SUBSCRIBER_COMMANDS = [
 OWNER_COMMANDS = COMMANDS + [
     {"command": "errores", "description": "Ver historial privado de resultados"},
     {"command": "trader", "description": "Ver informe privado del estudio IA Trader"},
+    {"command": "estudiar", "description": "Responder a un archivo para autorizar su análisis"},
+    {"command": "material", "description": "Ver estado del material enviado"},
     {"command": "invitar", "description": "Crear invitación de un solo uso"},
     {"command": "autorizar", "description": "Autorizar ID de usuario"},
     {"command": "expulsar", "description": "Eliminar acceso por ID"},
@@ -866,6 +868,8 @@ def help_text(is_owner=False):
     if is_owner:
         lines.extend(["/errores — ver historial privado de resultados",
                       "/trader — informe privado de IA Trader en prueba",
+                      "/estudiar — responde a un archivo para enviarlo a OpenAI para su análisis",
+                      "/material — estado del material enviado",
                       "/invitar — generar enlace de un solo uso (24 horas)",
                       "/autorizar ID — autorizar un usuario",
                       "/expulsar ID — eliminar acceso",
@@ -965,6 +969,9 @@ def process_updates(db):
                         reply = "Invitación inválida, usada o vencida. Pide una nueva al administrador."
                 elif not allowed(db, chat_id):
                     reply = "🔒 Rafa es privado. Solicita una invitación al administrador."
+                elif command in ("/estudiar", "/material") and is_owner:
+                    from rafa_trader_ingest import enqueue, status
+                    reply = enqueue(message) if command == "/estudiar" else status()
                 elif command == "/trader" and is_owner:
                     from rafa_trader_study import send_report, send_owner
                     report = send_report()
@@ -1133,5 +1140,6 @@ def send_message(chat_id, message, reply_markup=None):
     except (requests.RequestException, ValueError):
         log.exception("Telegram assistant reply failed")
         return False
+
 
 

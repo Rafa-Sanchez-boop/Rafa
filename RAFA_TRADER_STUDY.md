@@ -63,3 +63,18 @@ El supervisor detendrá el estudio al reiniciar y seguirá ejecutando Rafa.
 Para retirar la integración por completo, restaura el Dockerfile anterior y
 quita el comando /trader del asistente. La base del estudio permanece hasta
 que decidas borrarla. No se borra la base de Rafa.
+
+
+## Enviar material desde Telegram
+
+El administrador puede enviar un video, audio, nota de voz o archivo TXT/MD al
+chat privado de Rafa y responder al archivo con /estudiar. Ese comando autoriza
+el envío del material a OpenAI para transcripción y análisis, lo cual puede
+generar cargos. Usa únicamente material propio o con permiso. /material muestra
+el estado. /trader muestra el informe y las hipótesis que se hayan podido extraer.
+
+Telegram Bot API limita la descarga a 20 MB. El estudio admite por defecto hasta
+30 minutos por archivo audiovisual. Se puede ajustar el límite con
+RAFA_TRADER_MAX_VIDEO_MINUTES. El estudio toma hasta tres fotogramas y hasta
+60.000 caracteres de transcripción por archivo. La cola procesa en segundo
+plano. Las hipótesis se evalúan en contratos posteriores y no modifican a Rafa.
