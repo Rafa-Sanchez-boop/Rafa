@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import requests
+import rafa_trader_library as library
 
 log = logging.getLogger("rafa-trader-study")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -69,6 +70,7 @@ def connect(path=DB):
       predicted INTEGER NOT NULL, actual INTEGER NOT NULL,
       PRIMARY KEY(study_id,ticker,rule));
     """)
+    library.initialize(db)
     return db
 
 def get_json(url, params=None, **kwargs):
@@ -269,6 +271,10 @@ def record_observation(db, asset, market, data, now):
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (ticker,asset,now,closes,now-opened,strike,spot,json.dumps(features),json.dumps(evidence),
          baseline,probability,model_id,direction,action,ask,edge))
+    try:
+        library.snapshot(db,ticker,asset,now,candles,spot,strike,imbalance)
+    except (ValueError,TypeError,KeyError,sqlite3.Error):
+        log.exception("Independent library snapshot unavailable")
     db.commit()
     log.info("Study recorded %s %s %s (%s)",ticker,direction,action,model_id)
 
@@ -487,7 +493,9 @@ def study_youtube(db, now):
                         kind = "authorized_caption"
                 except requests.RequestException:
                     log.info("Caption permission unavailable for %s",video_id)
-            db.execute("INSERT OR IGNORE INTO studies VALUES (?,?,?,?,?,?,?)",
+            db.execute("""INSERT INTO studies VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,notes=excluded.notes
+                WHERE excluded.kind='authorized_caption' AND studies.kind='video_metadata'""",
                 (key_id,title,url,kind,now,json.dumps([]),notes))
         db.commit()
     except (requests.RequestException,ValueError,KeyError):
@@ -701,6 +709,7 @@ def report_text(db):
     lines.append(f"Modelo validado, evaluación posterior: {live['hits']}/{live['n']}.")
     lines.append(f"Candidatos de entrada resueltos: {candidates['hits']}/{candidates['n']}.")
     lines.append("Las cifras generales incluyen candidatos WAIT. Sin órdenes reales.")
+    lines.append(library.summary(db))
     return "\n".join(lines)
 
 def report_html(db):
@@ -722,13 +731,14 @@ def report_html(db):
     tests = db.execute("""SELECT rule,COUNT(*) n,SUM(predicted=actual) hits FROM
         (SELECT DISTINCT rule,ticker,predicted,actual FROM hypothesis_results) GROUP BY rule""").fetchall()
     test_html = "".join("<li>"+html.escape(r["rule"])+f" · {r['hits']}/{r['n']} al cierre</li>" for r in tests)
+    lab_html = library.report_html(db)
     return ("<!doctype html><html lang='es'><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
         "<title>Estudio IA Trader</title><style>body{font:15px system-ui;margin:20px;background:#101827;color:#e5e7eb}"
         "td,th{padding:8px;border-bottom:1px solid #465365;text-align:left}table{border-collapse:collapse}"
         ".scroll{overflow:auto}pre{white-space:pre-wrap}</style><h1>IA Trader · PRUEBA</h1><pre>"+summary+
         "</pre><h2>Últimas observaciones</h2><div class='scroll'><table><tr><th>Hora</th><th>Contrato</th>"
         "<th>Dirección</th><th>Estado</th><th>Precio</th><th>Cierre</th><th>Patrón</th><th>Modelo</th></tr>"+
-        "".join(rows)+"</table></div><h2>Estudios</h2><ul>"+study_html+"</ul><h2>Hipótesis evaluadas</h2><ul>"+test_html+"</ul><h2>Noticias recientes</h2><ul>"+news_html+"</ul></html>")
+        "".join(rows)+"</table></div><h2>Estudios</h2><ul>"+study_html+"</ul><h2>Hipótesis evaluadas</h2><ul>"+test_html+"</ul><h2>Noticias recientes</h2><ul>"+news_html+"</ul>"+lab_html+"</html>")
 
 def send_report():
     try:
@@ -745,6 +755,7 @@ def send_report():
 def main():
     log.info("Independent trader study started; read-only markets, no orders")
     db = connect()
+    library.start(DB,openai_response)
     from rafa_trader_ingest import start_worker
     start_worker()
     last_market = last_settle = 0

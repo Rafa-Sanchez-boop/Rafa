@@ -78,3 +78,33 @@ Telegram Bot API limita la descarga a 20 MB. El estudio admite por defecto hasta
 RAFA_TRADER_MAX_VIDEO_MINUTES. El estudio toma hasta tres fotogramas y hasta
 60.000 caracteres de transcripción por archivo. La cola procesa en segundo
 plano. Las hipótesis se evalúan en contratos posteriores y no modifican a Rafa.
+
+## Biblioteca y laboratorio independiente
+
+El módulo `rafa_trader_library.py` busca libros en el catálogo de Project Gutenberg,
+comprueba el campo de derechos de EE. UU. antes de descargar y guarda texto y
+procedencia en la base del estudio. La situación jurídica puede variar por país.
+También incorpora transcripciones autorizadas recibidas por la vía existente.
+Las fichas de videos sin subtítulos autorizados siguen siendo solo metadatos.
+
+Cada segmento genera hasta tres hipótesis declarativas limitadas a variables
+numéricas conocidas. Las reglas se registran con su fuente y se evalúan en cierres
+oficiales posteriores a su creación. No se ejecuta código producido por un modelo.
+El entrenamiento independiente por activo usa al menos 80 muestras de entrenamiento
+y 30 reservadas cronológicamente. Las predicciones posteriores se registran cuando
+el modelo supera la referencia en Brier por al menos 0.01 en la reserva. Se vuelve
+a evaluar cada 20 cierres nuevos como mínimo. La validación no garantiza ganancias.
+
+El informe de propietario `/trader` incluye progreso, hipótesis, resultados y
+modelos. La biblioteca no cambia las señales de Rafa, ni envía órdenes, ni agrega
+mensajes a suscriptores. Las fuentes públicas antiguas pueden no trasladarse bien
+a BTC/ETH y requieren pruebas prospectivas.
+
+Variables opcionales del servicio
+
+- `RAFA_TRADER_LAB_ENABLED=0` pausa el laboratorio en el siguiente arranque.
+- `RAFA_TRADER_LAB_DAILY_CALLS` limita las llamadas adicionales de extracción
+  por día UTC, con valor predeterminado 4 y máximo 12. Los intentos fallidos
+  también consumen el presupuesto. Las llamadas a la API pueden generar cargos.
+- Se reutiliza `OPENAI_API_KEY` para extraer hipótesis. La búsqueda y descarga
+  de libros no requieren esa clave.
