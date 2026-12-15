@@ -21,8 +21,6 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # For a private Telegram DM, the configured chat ID is the owner's user ID too.
 # TELEGRAM_OWNER_ID can override it if alerts are sent to a group or channel.
 OWNER_ID = os.getenv("TELEGRAM_OWNER_ID", "").strip() or CHAT_ID.strip()
-# The bot needs administrator permission to ban users in this channel.
-CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
 SERIES = os.getenv("KALSHI_SERIES", "KXBTC15M")
@@ -740,35 +738,18 @@ def record_user_profile(db, chat_id, user, seen=True):
                 str(user.get("first_name") or "")[:128],
                 str(user.get("last_name") or "")[:128], int(time.time()) if seen else 0))
 
-def remove_subscriber(db, target, require_channel=False):
+def remove_subscriber(db, target):
+    """Remove private bot access and notifications for this Telegram user."""
     if not valid_private_id(target):
         return "ID de usuario inválido."
     if target == OWNER_ID:
         return "El administrador principal no puede eliminarse."
     if not db.execute("SELECT 1 FROM telegram_allowed WHERE chat_id=?", (target,)).fetchone():
         return "Ese usuario ya no está autorizado."
-    if require_channel and not CHANNEL_ID:
-        return ("⚠️ Falta configurar el canal de Telegram. No se eliminó al usuario. "
-                "Configura TELEGRAM_CHANNEL_ID y los permisos del bot.")
-    if CHANNEL_ID:
-        try:
-            response = session.post(TELEGRAM_BASE + TOKEN + "/banChatMember",
-                                    json={"chat_id": CHANNEL_ID, "user_id": int(target)},
-                                    timeout=15)
-            payload = response.json()
-            if not response.ok or not payload.get("ok") or payload.get("result") is not True:
-                return ("No se pudo expulsar del canal. Revisa que el bot sea administrador "
-                        "y tenga permiso para restringir usuarios. El acceso del bot se conserva.")
-        except (requests.RequestException, ValueError):
-            log.warning("Telegram channel removal failed")
-            return "No se pudo verificar la expulsión del canal. Intenta de nuevo."
     db.execute("DELETE FROM telegram_allowed WHERE chat_id=?", (target,))
     db.execute("DELETE FROM telegram_subscribers WHERE chat_id=?", (target,))
     db.execute("DELETE FROM telegram_user_profiles WHERE chat_id=?", (target,))
-    if CHANNEL_ID:
-        return "✅ Usuario eliminado del canal y del acceso al bot."
-    return ("✅ Acceso al bot eliminado. ⚠️ No hay un canal configurado en el bot; "
-            "no se pudo expulsar del canal de Telegram.")
+    return "✅ Usuario eliminado del bot privado. Ya no recibirá señales ni podrá consultar el bot."
 
 
 def access_admin(db, command, question, with_buttons=False):
@@ -1096,7 +1077,7 @@ def handle_admin_callback(db, callback):
     data = callback.get("data") or ""
     if data.startswith("rafa_del:"):
         target = data.removeprefix("rafa_del:")
-        result = remove_subscriber(db, target, require_channel=True)
+        result = remove_subscriber(db, target)
         db.commit()
         answer(result)
         send_message(OWNER_ID, result)
