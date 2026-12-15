@@ -344,12 +344,28 @@ def openai_response(input_data, tools=None):
     key = os.getenv("OPENAI_API_KEY","")
     if not key:
         raise ValueError("OpenAI research key unavailable")
-    payload = {"model":os.getenv("RAFA_TRADER_RESEARCH_MODEL","gpt-5-mini"),
-               "input":input_data,"max_output_tokens":1200}
+    headers = {"Authorization":"Bearer "+key}
+    model = os.getenv("RAFA_TRADER_RESEARCH_MODEL","gpt-5-mini")
+    payload = {"model":model,"input":input_data,"max_output_tokens":1600}
     if tools:
         payload["tools"]=tools
-    response = SESSION.post("https://api.openai.com/v1/responses",
-        headers={"Authorization":"Bearer "+key},json=payload,timeout=90)
+    response = SESSION.post("https://api.openai.com/v1/responses",headers=headers,json=payload,timeout=90)
+    if response.status_code == 404:
+        try:
+            code = response.json().get("error",{}).get("code")
+            if code == "model_not_found":
+                listing = SESSION.get("https://api.openai.com/v1/models",headers=headers,timeout=20)
+                listing.raise_for_status()
+                available = {item.get("id") for item in listing.json().get("data",[])}
+                fallback = next((m for m in ("gpt-4.1-mini","gpt-4.1","gpt-4o-mini","gpt-4o")
+                                 if m in available and m != model),None)
+                if fallback:
+                    log.info("Research model unavailable; trying available model %s",fallback)
+                    payload["model"]=fallback
+                    response = SESSION.post("https://api.openai.com/v1/responses",
+                        headers=headers,json=payload,timeout=90)
+        except (requests.RequestException,ValueError,TypeError):
+            log.warning("Could not resolve an available research model")
     if not response.ok:
         code = ""
         try:
@@ -370,8 +386,14 @@ def discover_studies(db, now):
         last = db.execute("SELECT attempted FROM jobs WHERE name='web_research'").fetchone()
         found = db.execute("SELECT 1 FROM studies WHERE kind='web_metadata' LIMIT 1").fetchone()
         # At most one retry after a failed daily search.
-        if found or not last or now-last["attempted"] < 600 or not job_due(db,"web_research_retry",now,86400):
+        if found or not last:
             return
+        migration = db.execute("SELECT 1 FROM jobs WHERE name='web_model_fallback_v1'").fetchone()
+        if migration:
+            if now-last["attempted"] < 600 or not job_due(db,"web_research_retry",now,86400):
+                return
+        else:
+            job_due(db,"web_model_fallback_v1",now,86400)
     try:
         text = openai_response(
             "Busca fuentes públicas recientes sobre estrategias de ruptura y retest para BTC y ETH. "
