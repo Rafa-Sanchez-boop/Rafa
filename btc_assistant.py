@@ -21,6 +21,8 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # For a private Telegram DM, the configured chat ID is the owner's user ID too.
 # TELEGRAM_OWNER_ID can override it if alerts are sent to a group or channel.
 OWNER_ID = os.getenv("TELEGRAM_OWNER_ID", "").strip() or CHAT_ID.strip()
+# The bot needs administrator permission to ban users in this channel.
+CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
 SERIES = os.getenv("KALSHI_SERIES", "KXBTC15M")
@@ -52,7 +54,7 @@ OWNER_COMMANDS = COMMANDS + [
     {"command": "errores", "description": "Ver historial privado de resultados"},
     {"command": "invitar", "description": "Crear invitación de un solo uso"},
     {"command": "autorizar", "description": "Autorizar ID de usuario"},
-    {"command": "expulsar", "description": "Revocar acceso por ID"},
+    {"command": "expulsar", "description": "Eliminar acceso por ID"},
     {"command": "usuarios", "description": "Ver usuarios con nombre y estado"},
     {"command": "invitados", "description": "Listar usuarios autorizados"},
     {"command": "cancelarinvitaciones", "description": "Anular invitaciones pendientes"},
@@ -738,7 +740,38 @@ def record_user_profile(db, chat_id, user, seen=True):
                 str(user.get("first_name") or "")[:128],
                 str(user.get("last_name") or "")[:128], int(time.time()) if seen else 0))
 
-def access_admin(db, command, question):
+def remove_subscriber(db, target, require_channel=False):
+    if not valid_private_id(target):
+        return "ID de usuario inválido."
+    if target == OWNER_ID:
+        return "El administrador principal no puede eliminarse."
+    if not db.execute("SELECT 1 FROM telegram_allowed WHERE chat_id=?", (target,)).fetchone():
+        return "Ese usuario ya no está autorizado."
+    if require_channel and not CHANNEL_ID:
+        return ("⚠️ Falta configurar el canal de Telegram. No se eliminó al usuario. "
+                "Configura TELEGRAM_CHANNEL_ID y los permisos del bot.")
+    if CHANNEL_ID:
+        try:
+            response = session.post(TELEGRAM_BASE + TOKEN + "/banChatMember",
+                                    json={"chat_id": CHANNEL_ID, "user_id": int(target)},
+                                    timeout=15)
+            payload = response.json()
+            if not response.ok or not payload.get("ok") or payload.get("result") is not True:
+                return ("No se pudo expulsar del canal. Revisa que el bot sea administrador "
+                        "y tenga permiso para restringir usuarios. El acceso del bot se conserva.")
+        except (requests.RequestException, ValueError):
+            log.warning("Telegram channel removal failed")
+            return "No se pudo verificar la expulsión del canal. Intenta de nuevo."
+    db.execute("DELETE FROM telegram_allowed WHERE chat_id=?", (target,))
+    db.execute("DELETE FROM telegram_subscribers WHERE chat_id=?", (target,))
+    db.execute("DELETE FROM telegram_user_profiles WHERE chat_id=?", (target,))
+    if CHANNEL_ID:
+        return "✅ Usuario eliminado del canal y del acceso al bot."
+    return ("✅ Acceso al bot eliminado. ⚠️ No hay un canal configurado en el bot; "
+            "no se pudo expulsar del canal de Telegram.")
+
+
+def access_admin(db, command, question, with_buttons=False):
     if command == "/invitar":
         response = session.get(TELEGRAM_BASE + TOKEN + "/getMe", timeout=10)
         response.raise_for_status()
@@ -768,14 +801,14 @@ def access_admin(db, command, question):
                              ORDER BY COALESCE(NULLIF(p.first_name,''), NULLIF(p.username,''), a.chat_id) COLLATE NOCASE,
                                       p.last_name COLLATE NOCASE, a.chat_id""",
                           (OWNER_ID,)).fetchall()
-        page_size = 15
+        page_size = 10
         page_count = max(1, (len(rows) + page_size - 1) // page_size)
         page = min(page, page_count)
         start = (page - 1) * page_size
         end = min(start + page_size, len(rows))
         for profile_index in range(start, end):
             row = rows[profile_index]
-            if not row[1] and not row[2] and not row[3]:
+            if not any(row[1:4]):
                 try:
                     response = session.get(TELEGRAM_BASE + TOKEN + "/getChat",
                                            params={"chat_id": row[0]}, timeout=5)
@@ -788,14 +821,17 @@ def access_admin(db, command, question):
                                                0, row[5])
                 except (requests.RequestException, ValueError, TypeError):
                     log.debug("Could not refresh Telegram user profile")
+        buttons = []
         lines = ["👥 USUARIOS AUTORIZADOS: " + str(len(rows)), "Página " + str(page) + "/" + str(page_count)]
         for index, row in enumerate(rows[start:start + page_size], start + 1):
-            name = " ".join(part for part in (row[1], row[2]) if part) or "Nombre pendiente"
+            name = (" ".join(part for part in (row[1], row[2]) if part) or "Nombre pendiente")[:70]
             handle = "@" + row[3] if row[3] else "sin @usuario"
             status = "🔔 recibe señales" if row[5] else "⏸ no recibe avisos"
             last_seen = (datetime.fromtimestamp(int(row[4]), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                          if row[4] else "actividad sin registrar")
             lines.append(str(index) + ". " + name + " · " + handle + "\n   " + status + " · ID: " + str(row[0]) + " · última actividad: " + last_seen)
+            buttons.append([{"text": ("Eliminar · " + str(index) + " · " + name[:20] + " · " + str(row[0])),
+                             "callback_data": "rafa_del:" + str(row[0])}])
         if not rows:
             lines.append("No hay usuarios adicionales autorizados.")
         elif any(not row[1] and not row[2] and not row[3] for row in rows):
@@ -804,6 +840,15 @@ def access_admin(db, command, question):
             lines.append("Siguiente página: /usuarios " + str(page + 1))
         if page > 1:
             lines.append("Página anterior: /usuarios " + str(page - 1))
+        if with_buttons:
+            navigation = []
+            if page > 1:
+                navigation.append({"text": "‹ Anterior", "callback_data": "rafa_page:" + str(page - 1)})
+            if page < page_count:
+                navigation.append({"text": "Siguiente ›", "callback_data": "rafa_page:" + str(page + 1)})
+            if navigation:
+                buttons.append(navigation)
+            return "\n".join(lines), {"inline_keyboard": buttons}
         return "\n".join(lines)
     target = question.strip()
     if not valid_private_id(target):
@@ -813,9 +858,7 @@ def access_admin(db, command, question):
     if command == "/autorizar":
         db.execute("INSERT OR IGNORE INTO telegram_allowed VALUES (?)", (target,))
         return "Usuario autorizado. Puede abrir el bot y usar /play para recibir señales."
-    db.execute("DELETE FROM telegram_allowed WHERE chat_id=?", (target,))
-    db.execute("DELETE FROM telegram_subscribers WHERE chat_id=?", (target,))
-    return "Acceso revocado; ese usuario ya no recibe señales ni puede consultar el bot."
+    return remove_subscriber(db, target)
 
 
 def help_text(is_owner=False):
@@ -842,7 +885,7 @@ def help_text(is_owner=False):
         lines.extend(["/errores — ver historial privado de resultados",
                       "/invitar — generar enlace de un solo uso (24 horas)",
                       "/autorizar ID — autorizar un usuario",
-                      "/expulsar ID — quitar acceso",
+                      "/expulsar ID — eliminar acceso",
                       "/usuarios — ver usuarios con nombre, @usuario, ID y estado",
                       "/invitados — consultar usuarios autorizados",
                       "/cancelarinvitaciones — anular enlaces pendientes"])
@@ -915,6 +958,10 @@ def process_updates(db):
             is_private_chat = (message.get("chat") or {}).get("type") == "private"
             sender_id = str((sender or {}).get("id", ""))
             is_owner = bool(OWNER_ID and sender_id == OWNER_ID and is_private_chat)
+            if callback and (text.startswith("rafa_del:") or text.startswith("rafa_page:")):
+                handle_admin_callback(db, callback)
+                callback = {}
+                text = ""
             if (is_private_chat and valid_private_id(chat_id) and sender_id == chat_id
                     and isinstance(text, str) and text.strip()):
                 parts = text.strip().split(None, 1)
@@ -935,6 +982,13 @@ def process_updates(db):
                         reply = "Invitación inválida, usada o vencida. Pide una nueva al administrador."
                 elif not allowed(db, chat_id):
                     reply = "🔒 Rafa es privado. Solicita una invitación al administrador."
+                elif command in ("/usuarios", "/invitados") and is_owner:
+                    result = access_admin(db, command, question, with_buttons=True)
+                    if isinstance(result, tuple):
+                        send_message(chat_id, result[0], result[1])
+                        reply = None
+                    else:
+                        reply = result
                 elif command in ("/invitar", "/autorizar", "/expulsar", "/usuarios", "/invitados", "/cancelarinvitaciones"):
                     reply = access_admin(db, command, question) if is_owner else "Solo el administrador puede gestionar el acceso."
                 elif _asks_for_credentials(text):
@@ -990,7 +1044,8 @@ def process_updates(db):
                                           is_owner=is_owner)
                 else:
                     reply = "No reconozco ese comando. Usa /ayuda."
-                send_message(chat_id, reply)
+                if reply is not None:
+                    send_message(chat_id, reply)
             if callback.get("id"):
                 answer_callback_query(callback["id"])
         except Exception:
@@ -1020,16 +1075,70 @@ def answer_callback_query(callback_id):
         return False
 
 
-def send_message(chat_id, message):
+def handle_admin_callback(db, callback):
+    message = callback.get("message") or {}
+    chat = message.get("chat") or {}
+    sender = str((callback.get("from") or {}).get("id", ""))
+    callback_id = callback.get("id")
+    if not callback_id:
+        return
+    def answer(text):
+        try:
+            session.post(TELEGRAM_BASE + TOKEN + "/answerCallbackQuery",
+                         json={"callback_query_id": callback_id, "text": text[:200]},
+                         timeout=10).raise_for_status()
+        except requests.RequestException:
+            log.warning("Could not answer Telegram callback")
+    if (not valid_private_id(OWNER_ID) or sender != OWNER_ID
+            or chat.get("type") != "private" or str(chat.get("id")) != OWNER_ID):
+        answer("Solo el administrador puede gestionar usuarios.")
+        return
+    data = callback.get("data") or ""
+    if data.startswith("rafa_del:"):
+        target = data.removeprefix("rafa_del:")
+        result = remove_subscriber(db, target, require_channel=True)
+        db.commit()
+        answer(result)
+        send_message(OWNER_ID, result)
+        page_match = re.search(r"Página ([1-9][0-9]*)/", message.get("text") or "")
+        if page_match:
+            listing = access_admin(db, "/usuarios", page_match.group(1), with_buttons=True)
+            if isinstance(listing, tuple):
+                try:
+                    session.post(TELEGRAM_BASE + TOKEN + "/editMessageText",
+                        json={"chat_id": OWNER_ID, "message_id": message.get("message_id"),
+                              "text": listing[0], "reply_markup": listing[1]}, timeout=15)
+                except requests.RequestException:
+                    log.warning("Could not refresh Telegram user list")
+    elif re.fullmatch(r"rafa_page:[1-9][0-9]{0,6}", data):
+        page = data.split(":", 1)[1]
+        result = access_admin(db, "/usuarios", page, with_buttons=True)
+        answer("Página actualizada.")
+        if isinstance(result, tuple):
+            try:
+                response = session.post(TELEGRAM_BASE + TOKEN + "/editMessageText",
+                    json={"chat_id": OWNER_ID, "message_id": message.get("message_id"),
+                          "text": result[0][:4000], "reply_markup": result[1]}, timeout=15)
+                if not response.ok:
+                    send_message(OWNER_ID, result[0], result[1])
+            except requests.RequestException:
+                send_message(OWNER_ID, result[0], result[1])
+    else:
+        answer("Botón desconocido.")
+
+
+def send_message(chat_id, message, reply_markup=None):
     if not TOKEN:
         return False
     try:
         response = session.post(
             TELEGRAM_BASE + TOKEN + "/sendMessage",
-            json={"chat_id": chat_id, "text": message[:4000]},
+            json={"chat_id": chat_id, "text": message[:4000],
+                  **({"reply_markup": reply_markup} if reply_markup is not None else {})},
             timeout=15)
         response.raise_for_status()
         return bool(response.json().get("ok"))
     except (requests.RequestException, ValueError):
         log.exception("Telegram assistant reply failed")
         return False
+
