@@ -889,7 +889,7 @@ def process_updates(db):
         params["offset"] = offset
     try:
         response = session.get(TELEGRAM_BASE + TOKEN + "/getUpdates",
-                               params=params, timeout=10)
+                               params=params, timeout=3)
         response.raise_for_status()
         updates = response.json().get("result", [])
     except requests.HTTPError as exc:
