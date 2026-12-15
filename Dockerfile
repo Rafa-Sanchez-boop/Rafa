@@ -1,7 +1,8 @@
 FROM python:3.12-slim
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY kalshi_bot.py btc_assistant.py .
+COPY kalshi_bot.py btc_assistant.py rafa_trader_study.py rafa_trader_supervisor.py .
 ENV PYTHONUNBUFFERED=1
-CMD ["python", "-u", "kalshi_bot.py"]
+CMD ["python", "-u", "rafa_trader_supervisor.py"]

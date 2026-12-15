@@ -50,6 +50,7 @@ SUBSCRIBER_COMMANDS = [
 ]
 OWNER_COMMANDS = COMMANDS + [
     {"command": "errores", "description": "Ver historial privado de resultados"},
+    {"command": "trader", "description": "Ver informe privado del estudio IA Trader"},
     {"command": "invitar", "description": "Crear invitación de un solo uso"},
     {"command": "autorizar", "description": "Autorizar ID de usuario"},
     {"command": "expulsar", "description": "Eliminar acceso por ID"},
@@ -864,6 +865,7 @@ def help_text(is_owner=False):
     ]
     if is_owner:
         lines.extend(["/errores — ver historial privado de resultados",
+                      "/trader — informe privado de IA Trader en prueba",
                       "/invitar — generar enlace de un solo uso (24 horas)",
                       "/autorizar ID — autorizar un usuario",
                       "/expulsar ID — eliminar acceso",
@@ -963,6 +965,15 @@ def process_updates(db):
                         reply = "Invitación inválida, usada o vencida. Pide una nueva al administrador."
                 elif not allowed(db, chat_id):
                     reply = "🔒 Rafa es privado. Solicita una invitación al administrador."
+                elif command == "/trader" and is_owner:
+                    from rafa_trader_study import send_report, send_owner
+                    report = send_report()
+                    if isinstance(report, tuple):
+                        summary, document = report
+                        delivered = send_owner(summary, document)
+                        reply = None if delivered else summary
+                    else:
+                        reply = report
                 elif command in ("/usuarios", "/invitados") and is_owner:
                     result = access_admin(db, command, question, with_buttons=True)
                     if isinstance(result, tuple):
@@ -1122,4 +1133,5 @@ def send_message(chat_id, message, reply_markup=None):
     except (requests.RequestException, ValueError):
         log.exception("Telegram assistant reply failed")
         return False
+
 
