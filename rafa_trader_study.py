@@ -285,6 +285,7 @@ def settle(db, now):
                        (int(result=="yes"),now,row["ticker"]))
             db.commit()
             changed = True
+            log.info("Study settled %s official=%s",row["ticker"],result.upper())
         except (requests.RequestException, ValueError, KeyError):
             log.warning("Could not settle %s",row["ticker"])
     if changed:
