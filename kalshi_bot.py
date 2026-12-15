@@ -61,6 +61,10 @@ COMBO_DEFAULT_WEIGHTS = {
     "market": 0.44, "path": 0.20, "level": 0.08,
     "spot": 0.20, "cycles": 0.04, "calibration": 0.04,
 }
+# Passive audit only: measure a moderate joint gate without changing live alerts.
+COMBO_SHADOW_MIN_TOTAL = 30
+COMBO_SHADOW_MIN_DIRECTION = 10
+COMBO_SHADOW_MIN_JOINT_ACCURACY = 0.60
 COMBO_QUALITY_FILTERS_ENABLED = False
 COMBO_MIN_SETTLED = 30
 COMBO_MIN_JOINT_ACCURACY = 0.90
@@ -3741,6 +3745,7 @@ def check_results(db, now):
 
     evaluate_combo_reviews(db, now)
     maybe_adapt_combo_weights(db, now)
+    evaluate_combo_joint_shadow(db, now)
 
     # Price-based BTC reviews are secondary and must not hold up official results.
     evaluate_btc_forecasts(db, now)
@@ -4249,6 +4254,99 @@ def record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, close_at, alert
          COMBO_RULE_VERSION))
 
 
+def ensure_combo_joint_shadow_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS kalshi_combo_joint_shadow (
+        combo_key TEXT PRIMARY KEY,
+        btc_ticker TEXT NOT NULL,
+        eth_ticker TEXT NOT NULL,
+        issued_at REAL NOT NULL,
+        btc_direction TEXT NOT NULL,
+        eth_direction TEXT NOT NULL,
+        combo_version TEXT NOT NULL,
+        prior_total INTEGER NOT NULL,
+        prior_pair_n INTEGER NOT NULL,
+        prior_pair_hits INTEGER NOT NULL,
+        prior_pair_accuracy REAL,
+        decision TEXT NOT NULL,
+        actual_btc TEXT,
+        actual_eth TEXT,
+        joint_correct INTEGER,
+        evaluated_at REAL
+    )""")
+
+
+def record_combo_joint_shadow(db, combo_key, btc_leg, eth_leg, now):
+    """Record a passive, leakage-free joint-gate decision for later scoring."""
+    ensure_combo_joint_shadow_table(db)
+    btc_direction = btc_leg["direction"]
+    eth_direction = eth_leg["direction"]
+    history = db.execute("""SELECT c.btc_direction,c.eth_direction,
+            b.result,e.result
+        FROM kalshi_combo_forecasts c
+        JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
+        JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
+        WHERE c.combo_version=? AND c.alert_sent=1 AND c.issued_at<?
+          AND b.result IN ('yes','no') AND e.result IN ('yes','no')
+        ORDER BY c.issued_at""", (COMBO_RULE_VERSION, now)).fetchall()
+    total = len(history)
+    matching = [
+        (bd == ("UP" if br == "yes" else "DOWN")
+         and ed == ("UP" if er == "yes" else "DOWN"))
+        for bd, ed, br, er in history
+        if bd == btc_direction and ed == eth_direction
+    ]
+    pair_n = len(matching)
+    pair_hits = sum(matching)
+    accuracy = pair_hits / pair_n if pair_n else None
+    if total < COMBO_SHADOW_MIN_TOTAL or pair_n < COMBO_SHADOW_MIN_DIRECTION:
+        decision = "WARMUP"
+    elif accuracy >= COMBO_SHADOW_MIN_JOINT_ACCURACY:
+        decision = "PASS"
+    else:
+        decision = "BLOCK"
+    db.execute("""INSERT OR IGNORE INTO kalshi_combo_joint_shadow
+        (combo_key,btc_ticker,eth_ticker,issued_at,btc_direction,eth_direction,
+         combo_version,prior_total,prior_pair_n,prior_pair_hits,prior_pair_accuracy,decision)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (combo_key, btc_leg["ticker"], eth_leg["ticker"], now,
+         btc_direction, eth_direction, COMBO_RULE_VERSION, total, pair_n,
+         pair_hits, accuracy, decision))
+
+
+def evaluate_combo_joint_shadow(db, now):
+    """Score shadow decisions against the two official Kalshi settlements."""
+    ensure_combo_joint_shadow_table(db)
+    pending = db.execute("""SELECT combo_key,btc_ticker,eth_ticker,
+            btc_direction,eth_direction
+        FROM kalshi_combo_joint_shadow WHERE joint_correct IS NULL""").fetchall()
+    newly_evaluated = 0
+    for combo_key, btc_ticker, eth_ticker, btc_direction, eth_direction in pending:
+        outcomes = db.execute("""SELECT
+                (SELECT result FROM kalshi_only_results WHERE ticker=?),
+                (SELECT result FROM kalshi_only_results WHERE ticker=?)""",
+            (btc_ticker, eth_ticker)).fetchone()
+        if outcomes is None or outcomes[0] not in ("yes", "no") or outcomes[1] not in ("yes", "no"):
+            continue
+        btc_actual = "UP" if outcomes[0] == "yes" else "DOWN"
+        eth_actual = "UP" if outcomes[1] == "yes" else "DOWN"
+        correct = int(btc_direction == btc_actual and eth_direction == eth_actual)
+        db.execute("""UPDATE kalshi_combo_joint_shadow
+            SET actual_btc=?,actual_eth=?,joint_correct=?,evaluated_at=?
+            WHERE combo_key=? AND joint_correct IS NULL""",
+            (btc_actual, eth_actual, correct, now, combo_key))
+        newly_evaluated += db.execute("SELECT changes()").fetchone()[0]
+    if newly_evaluated:
+        groups = db.execute("""SELECT decision,COUNT(*),SUM(joint_correct)
+            FROM kalshi_combo_joint_shadow WHERE joint_correct IS NOT NULL
+            GROUP BY decision ORDER BY decision""").fetchall()
+        summary = " · ".join(
+            f"{decision}={hits}/{count} ({hits/count:.0%})"
+            for decision, count, hits in groups if count
+        )
+        log.info("COMBO JOINT GATE SHADOW · newly settled=%d · %s",
+                 newly_evaluated, summary or "no evaluated groups")
+
+
 def combo_confirmation_ready(combo_key, btc_leg, eth_leg, btc_probability, eth_probability, now):
     """Require a fresh, uninterrupted run of aligned paired quotes before publishing an entry."""
     state = combo_confirmation_states.get(combo_key)
@@ -4312,6 +4410,8 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
                      combo_key, btc_leg["direction"], eth_leg["direction"],
                      stable_samples, COMBO_CONFIRMATION_SAMPLES, stable_seconds)
         return
+    # Passive audit only: this records the filter decision without affecting alerts.
+    record_combo_joint_shadow(db, combo_key, btc_leg, eth_leg, now)
     if (COMBO_QUALITY_FILTERS_ENABLED and
             (btc_market_probability < COMBO_MIN_MARKET_PROBABILITY
              or eth_market_probability < COMBO_MIN_MARKET_PROBABILITY)):
