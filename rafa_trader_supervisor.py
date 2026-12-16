@@ -19,6 +19,8 @@ def main():
     signal.signal(signal.SIGINT, stop)
     core = subprocess.Popen([sys.executable, "-u", "kalshi_bot.py"])
     study = None
+    paper = None
+    paper_retry = 0
     retry_at = 0
     try:
         while not stopping:
@@ -40,12 +42,25 @@ def main():
                 except OSError:
                     log.exception("Could not start study")
                 retry_at = time.monotonic() + 60
+            paper_enabled = os.getenv('RAFA_AUTO_KALSHI_ENABLED', '1').lower() in ('1','true','yes')
+            if not paper_enabled and paper and paper.poll() is None:
+                paper.terminate()
+                try: paper.wait(timeout=10)
+                except subprocess.TimeoutExpired: paper.kill()
+                paper = None
+            if paper_enabled and (paper is None or paper.poll() is not None) and time.monotonic() >= paper_retry:
+                try:
+                    paper = subprocess.Popen([sys.executable, '-u', 'rafa_auto_kalshi.py'])
+                    log.info('Independent Rafa Auto Kalshi PAPER started')
+                except OSError:
+                    log.exception('Could not start independent paper process')
+                paper_retry = time.monotonic() + 60
             time.sleep(2)
     finally:
-        for child in (study, core):
+        for child in (paper, study, core):
             if child and child.poll() is None:
                 child.terminate()
-        for child in (study, core):
+        for child in (paper, study, core):
             if child and child.poll() is None:
                 try:
                     child.wait(timeout=15)
