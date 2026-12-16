@@ -13,7 +13,7 @@ BASE = "https://external-api.kalshi.com/trade-api/v2"
 SOURCE = os.getenv("DB_PATH", "/var/data/kalshi_bot.sqlite3")
 DEST = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi.sqlite3")
 INITIAL = 500000  # USD cents, entirely virtual
-LEG_BUDGET = 2500
+LEG_BUDGET = 10000  # Max entry cost for a single asset; combos share this budget.
 MAX_EXPOSURE = 10000
 DAILY_RISK = 15000
 MAX_ASK = 75
@@ -130,6 +130,7 @@ def enter(db,s,now,get_market=market):
     def reject(why): decide(db,s,now,"OMITIDA",why)
     if not 0<=now-s["issued"]<=SIGNAL_MAX_AGE: return reject("Señal vencida")
     if len(s["legs"])!=(2 if s["kind"]=="COMBO" else 1): return reject("Número de patas inválido")
+    leg_budget=LEG_BUDGET//len(s["legs"])
     started=time.monotonic()
     plans=[]
     for ticker,direction in s["legs"]:
@@ -146,8 +147,8 @@ def enter(db,s,now,get_market=market):
         if not q: return
         bid,ask,_,size=q
         if ask>MAX_ASK or ask-bid>MAX_SPREAD: return reject("Precio tardío o spread amplio")
-        qty=min(size,LEG_BUDGET//ask)
-        while qty>0 and qty*ask+fee(qty,ask)>LEG_BUDGET: qty-=1
+        qty=min(size,leg_budget//ask)
+        while qty>0 and qty*ask+fee(qty,ask)>leg_budget: qty-=1
         if qty<=0: return reject("Liquidez o presupuesto insuficiente")
         plans.append((ticker,side,qty,ask,fee(qty,ask),close))
     elapsed=time.monotonic()-started
