@@ -108,7 +108,7 @@ def signals(src, cutoff):
 def decide(db,s,now,decision,reason):
     db.execute("INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,?,?)",
         (s["id"],s["kind"],s["issued"],now,s["version"],decision,reason,json.dumps(s["legs"])))
-    LOG.info("PAPER %s %s %s",s["kind"],decision,reason)
+    LOG.info("%s %s %s %s","SUPERVISOR PAPER" if s["version"]=="technical-shadow-v1" else "PAPER",s["kind"],decision,reason)
 def stats(db,kind=None):
     where=" WHERE closed IS NOT NULL"+(" AND kind=?" if kind else "")
     args=(kind,) if kind else ()
@@ -220,7 +220,8 @@ def close_position(db,p,price,now,reason,settlement=False):
         f"\nResultado neto: {money(total)}\n{kind}: {n} cerradas / {w} positivas · {money(agg)}\nSaldo disponible: {money(cash)} · capital comprometido: {money(reserved)}")
     if n>=200:
         notice(db,"milestone200:"+kind,f"RAFA AUTO KALSHI · 200 operaciones {kind} evaluadas. {w}/{n} positivas; neto después de costes estimados: {money(agg)}. Revisar resultados antes de ajustar parámetros.")
-    LOG.info("PAPER CLOSED %s net_cents=%s count=%s",kind,total,n)
+    version=db.execute("SELECT version FROM groups WHERE id=?",(group,)).fetchone()[0]
+    LOG.info("%s CLOSED %s net_cents=%s count=%s","SUPERVISOR PAPER" if version=="technical-shadow-v1" else "PAPER",kind,total,n)
 
 def manage(db,now,get_market=market):
     for p in db.execute("SELECT * FROM positions WHERE closed IS NULL").fetchall():
@@ -253,12 +254,230 @@ def deliver(db):
             if not resp.ok: LOG.warning("Paper owner notice failed HTTP %s",resp.status_code)
         except requests.RequestException: LOG.warning("Paper owner notice unavailable")
 
+# Experimental technical-candidate supervisor. Independent paper ledger;
+# existing AUTO KALSHI execution flow and original prediction DB are unchanged.
+SUPERVISOR_VERSION = "technical-shadow-v1"
+SUPERVISOR_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_supervisor_experimental.sqlite3")
+SUPERVISOR_PAPER_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_supervisor_paper.sqlite3")
+STUDY_DB = os.path.join(os.getenv("RAFA_TRADER_DATA_DIR", "/var/data/rafa_trader_study"), "study.sqlite3")
+TIE_BAND = 0.02  # absolute estimated edge; historical data is never added to the technical score
+MIN_HISTORY = 30  # distinct officially settled contracts for each tied asset/direction
+MIN_HISTORY_GAP = 0.02
+SUPERVISOR_ENABLED = os.getenv("RAFA_AUTO_SUPERVISOR_ENABLED", "1").lower() in ("1", "true", "yes")
+
+def supervisor_open(path=SUPERVISOR_DB):
+    c = sqlite3.connect(path, timeout=2)
+    c.row_factory = sqlite3.Row
+    c.executescript("""
+      CREATE TABLE IF NOT EXISTS frozen_reference(
+        id INTEGER PRIMARY KEY CHECK(id=1), cutoff REAL NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS supervisor_choices(
+        closes INTEGER PRIMARY KEY, observed REAL NOT NULL, version TEXT NOT NULL,
+        technical TEXT NOT NULL, selected TEXT NOT NULL, decision TEXT NOT NULL,
+        candidates TEXT NOT NULL, technical_actual INTEGER, selected_actual INTEGER);
+    """)
+    return c
+
+def freeze_reference(dst, source_path, now):
+    """Exactly one persistent copy, of aggregates only; no original DB writes."""
+    frozen = dst.execute("SELECT cutoff,data FROM frozen_reference WHERE id=1").fetchone()
+    if frozen:
+        return float(frozen["cutoff"]), json.loads(frozen["data"])
+    # Pick one latest actually issued original alert per officially settled contract.
+    # Do not inflate counts by treating multiple phases of one contract as independent.
+    with closing(source_open(source_path)) as src:
+        rows = src.execute("""
+            WITH ranked AS (
+              SELECT a.ticker,a.direction,r.result,
+                     ROW_NUMBER() OVER(PARTITION BY a.ticker ORDER BY a.sent_at DESC,a.phase DESC) AS rnk
+              FROM kalshi_only_alerts a JOIN kalshi_only_results r ON r.ticker=a.ticker
+              WHERE a.direction IN ('UP','DOWN') AND r.result IN ('yes','no')
+                AND a.sent_at<r.observed_at AND r.observed_at<=? AND a.sent_at<?
+            )
+            SELECT ticker,direction,result FROM ranked WHERE rnk=1
+            """, (now, now)).fetchall()
+    data = {}
+    for ticker, direction, result in rows:
+        asset = next((name for name, series in zip(("BTC","ETH"), SERIES) if ticker.startswith(series+"-")), None)
+        if asset is None:
+            continue
+        cell = data.setdefault(asset+"|"+direction, {"count":0,"wins":0})
+        cell["count"] += 1
+        cell["wins"] += int((direction == "UP") == (result == "yes"))
+    if not data:
+        return None  # no valid history yet: wait; do not lock an empty reference
+    with dst:
+        dst.execute("INSERT OR IGNORE INTO frozen_reference VALUES(1,?,?)", (now,json.dumps(data,sort_keys=True)))
+    LOG.info("AUTO SUPERVISOR frozen historical reference · %s unique settled contracts · cutoff=%s",
+             sum(x["count"] for x in data.values()), datetime.fromtimestamp(now, timezone.utc).isoformat())
+    frozen = dst.execute("SELECT cutoff,data FROM frozen_reference WHERE id=1").fetchone()
+    return float(frozen["cutoff"]), json.loads(frozen["data"])
+
+def supervisor_candidates(study, now):
+    """Only prequalified independent study candidates. Never invent or reverse signals."""
+    candidates = []
+    for row in study.execute("""
+        SELECT ticker,asset,issued,closes,direction,model_id,ask,edge
+        FROM observations
+        WHERE action='CANDIDATE' AND actual IS NULL
+          AND issued BETWEEN ? AND ? AND closes>=?
+          AND direction IN ('UP','DOWN') AND model_id LIKE 'model:%'
+        ORDER BY issued,ticker
+        """,(now-SIGNAL_MAX_AGE,now,now+MIN_ENTRY_SECONDS)):
+        c = dict(row)
+        try:
+            valid_series = c["asset"] in ("BTC","ETH") and c["ticker"].startswith(SERIES[("BTC","ETH").index(c["asset"])]+"-")
+            if valid_series and 0 < float(c["ask"]) <= .65 and .05 <= float(c["edge"]) <= 1 and c["closes"]>c["issued"]:
+                candidates.append(c)
+        except (ValueError,TypeError,KeyError):
+            continue
+    return candidates
+
+def supervisor_select(candidates, reference):
+    """Reference may only reorder an actual technical tie; never create candidates."""
+    ranked = sorted(candidates,key=lambda c:(-float(c["edge"]),float(c["issued"]),c["ticker"]))
+    if not ranked:
+        return None
+    leader = ranked[0]
+    tied = [c for c in ranked if float(leader["edge"])-float(c["edge"]) <= TIE_BAND+1e-9]
+    def historic(c):
+        x=reference.get(c["asset"]+"|"+c["direction"],{})
+        n,w=x.get("count",0),x.get("wins",0)
+        return (n,(w+1)/(n+2)) if n>=MIN_HISTORY and 0<=w<=n else (n,None)
+    chosen, reason = leader, "PRIORIDAD_TECNICA"
+    if len(tied)>1:
+        scored=[(c,historic(c)) for c in tied]
+        if all(h[1] is not None for _,h in scored):
+            scored.sort(key=lambda x:(-x[1][1],-float(x[0]["edge"]),x[0]["ticker"]))
+            # Static historic rates are descriptive; use only a clear difference.
+            if scored[0][1][1]-scored[1][1][1]>=MIN_HISTORY_GAP:
+                chosen=scored[0][0]
+                reason="DESEMPATE_HISTORICO" if chosen["ticker"]!=leader["ticker"] else "HISTORIA_CONFIRMA_TECNICO"
+            else: reason="EMPATE_HISTORICO_NO_CONCLUYENTE"
+        else: reason="HISTORIA_INSUFICIENTE"
+    audit=[{**c,"historical_n":historic(c)[0],"historical_smoothed_rate":historic(c)[1],
+            "within_technical_tie":any(c["ticker"]==t["ticker"] for t in tied)} for c in ranked]
+    return leader,chosen,reason,audit
+
+def supervisor_step(dst, now, source_path=SOURCE, study_path=STUDY_DB):
+    """Independent audit, one comparison per contract close time, settled by study results."""
+    try:
+        snapshot=freeze_reference(dst,source_path,now)
+    except (sqlite3.Error,OSError,ValueError):
+        snapshot=None
+    ref=snapshot[1] if snapshot else {}
+    with closing(source_open(study_path)) as study:
+        candidates=supervisor_candidates(study,now)
+        buckets={}
+        for c in candidates:
+            buckets.setdefault(round(c["closes"]),[]).append(c)
+        for closes, options in buckets.items():
+            if dst.execute("SELECT 1 FROM supervisor_choices WHERE closes=?",(closes,)).fetchone():
+                continue
+            # Briefly allow BTC and ETH observations from the same window to arrive.
+            # Never wait beyond the original prediction's freshness limit.
+            if len(options)==1 and now-options[0]["issued"]<10:
+                continue
+            leader,chosen,reason,audit=supervisor_select(options,ref)
+            with dst:
+                dst.execute("""INSERT OR IGNORE INTO supervisor_choices
+                 (closes,observed,version,technical,selected,decision,candidates)
+                 VALUES(?,?,?,?,?,?,?)""",(closes,now,SUPERVISOR_VERSION,json.dumps(leader),
+                    json.dumps(chosen),reason,json.dumps(audit)))
+            LOG.info("AUTO SUPERVISOR COMPARE %s technical=%s %s selected=%s %s candidates=%s",
+                     reason,leader["asset"],leader["direction"],chosen["asset"],chosen["direction"],len(options))
+        for r in dst.execute("""SELECT * FROM supervisor_choices
+                WHERE closes<=? AND (technical_actual IS NULL OR selected_actual IS NULL)
+                ORDER BY closes DESC LIMIT 40""",(now,)).fetchall():
+            def actual(payload):
+                candidate=json.loads(payload)
+                observed=study.execute("SELECT actual,settled FROM observations WHERE ticker=?",(candidate["ticker"],)).fetchone()
+                if observed and observed["actual"] in (0,1) and observed["settled"] is not None and observed["settled"]>=r["closes"] and observed["settled"]<=now:
+                    return int((candidate["direction"]=="UP")==bool(observed["actual"]))
+                return None
+            a,b=actual(r["technical"]),actual(r["selected"])
+            with dst:
+                dst.execute("UPDATE supervisor_choices SET technical_actual=COALESCE(technical_actual,?),selected_actual=COALESCE(selected_actual,?) WHERE closes=?",(a,b,r["closes"]))
+            if a is not None and b is not None:
+                LOG.info("AUTO SUPERVISOR SETTLED %s technical=%s selected=%s",r["decision"],a,b)
+
+
+def supervisor_paper_step(audit_db, paper_db, now, get_market):
+    """Execute only the selected technical candidate in a separate virtual account."""
+    with paper_db:
+        manage(paper_db,now,get_market)
+    for row in audit_db.execute("SELECT selected,decision FROM supervisor_choices WHERE observed>=? ORDER BY observed",(now-SIGNAL_LOOKBACK,)).fetchall():
+        c=json.loads(row["selected"])
+        signal=dict(id="experimental:"+c["ticker"],kind="INDIVIDUAL",issued=c["issued"],
+                    legs=[(c["ticker"],c["direction"])],version=SUPERVISOR_VERSION,close=c["closes"])
+        # Reuses genuine executable quote, freshness, price, spread, size, cash,
+        # exposure and daily loss checks. The selector has no power to waive them.
+        with paper_db:
+            enter(paper_db,signal,now,get_market)
+    # No Telegram notices are sent for this account; do not allow notices to grow.
+    with paper_db:
+        paper_db.execute("DELETE FROM notices WHERE attempted IS NULL")
+
+def supervisor_run():
+    """Own thread, DB connections and HTTP session; no dependence on primary entry loop."""
+    session=requests.Session()
+    session.headers["User-Agent"]="RafaAutoKalshiExperimental/1.0"
+    def technical_market(ticker):
+        if not any(ticker.startswith(s+"-") for s in SERIES):
+            return None
+        try:
+            r=session.get(BASE+"/markets/"+urlquote(ticker,safe=""),timeout=(2,3))
+            r.raise_for_status()
+            m=r.json().get("market",{})
+            return m if m.get("ticker")==ticker else None
+        except (requests.RequestException,ValueError):
+            return None
+    audit=paper=None
+    last_compare=last_report=0
+    LOG.info("AUTO SUPERVISOR experimental · independent simulated account · historical tie only")
+    while True:
+        now=time.time()
+        try:
+            if audit is None:
+                audit=supervisor_open()
+            if paper is None:
+                paper=init(SUPERVISOR_PAPER_DB)
+            if now-last_compare>=10:
+                last_compare=now
+                try:
+                    supervisor_step(audit,now)
+                except (sqlite3.Error,OSError,ValueError,TypeError,KeyError):
+                    LOG.warning("AUTO SUPERVISOR waiting for study/history · isolated trial")
+            supervisor_paper_step(audit,paper,time.time(),technical_market)
+            if now-last_report>=300:
+                last_report=now
+                frozen=audit.execute("SELECT cutoff,data FROM frozen_reference WHERE id=1").fetchone()
+                num=sum(r["count"] for r in json.loads(frozen["data"]).values()) if frozen else 0
+                count,compared,changed,base,selected=audit.execute("""SELECT COUNT(*),
+                    COALESCE(SUM(technical_actual IS NOT NULL AND selected_actual IS NOT NULL),0),
+                    COALESCE(SUM(decision='DESEMPATE_HISTORICO'),0),
+                    COALESCE(SUM(CASE WHEN technical_actual IS NOT NULL AND selected_actual IS NOT NULL THEN technical_actual ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN technical_actual IS NOT NULL AND selected_actual IS NOT NULL THEN selected_actual ELSE 0 END),0)
+                    FROM supervisor_choices""").fetchone()
+                LOG.info("AUTO SUPERVISOR REPORT reference=%s candidates=%s compared=%s changed=%s technical_hits=%s selected_hits=%s paper=%s",
+                         num,count,compared,changed,base,selected,stats(paper)[:3])
+        except Exception:
+            LOG.exception("AUTO SUPERVISOR trial failed; primary execution remains independent")
+            for c in (audit,paper):
+                if c:
+                    try:c.rollback()
+                    except sqlite3.Error:pass
+        time.sleep(3)
+
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
     db=init();start=float(db.execute("SELECT v FROM meta WHERE k='start'").fetchone()[0])
     with db: notice(db,"startup-paper-v1","🤖 RAFA AUTO KALSHI PRO · SIMULACIÓN ACTIVADA\nSaldo inicial virtual: $5,000.\nSeguimiento de señales originales BTC/ETH y combos últimos 3 min.\nCompra, venta y liquidación simuladas. Ninguna orden real.")
     LOG.info("RAFA AUTO KALSHI PAPER active · %s · initial virtual USD 5000 · no real orders · max signal age %ss · adaptive risk sizing",VERSION,SIGNAL_MAX_AGE)
     last_report=0
+    if SUPERVISOR_ENABLED:
+        import threading
+        threading.Thread(target=supervisor_run,name="rafa-experimental-supervisor",daemon=True).start()
     while True:
         now=time.time()
         try:
@@ -278,4 +497,5 @@ def main():
         time.sleep(3)
 
 if __name__=="__main__": main()
+
 
