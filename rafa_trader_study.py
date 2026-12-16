@@ -39,6 +39,122 @@ MIN_ELAPSED = 120
 MAX_ELAPSED = 300
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = "RafaIndependentStudy/1.0"
+# Public market routes only, with the existing dedicated market-data key.
+KALSHI_SESSION = requests.Session()
+KALSHI_SESSION.headers["User-Agent"] = "RafaIndependentStudy/1.1"
+_kalshi_private = None
+_kalshi_cooldown = 0.0
+_kalshi_auth_cooldown = 0.0
+_market_health = {}
+
+
+class StudyMarketReadError(Exception):
+    pass
+
+
+class StudyMarketReadDeferred(StudyMarketReadError):
+    pass
+
+
+def kalshi_market_headers(path):
+    global _kalshi_private
+    key_id = os.getenv("KALSHI_READ_KEY_ID", "")
+    pem = os.getenv("KALSHI_READ_PRIVATE_KEY", "")
+    if not key_id or not pem or time.monotonic() < _kalshi_auth_cooldown:
+        return {}
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
+    if _kalshi_private is None:
+        _kalshi_private = serialization.load_pem_private_key(pem.replace("\\n", "\n").encode(), password=None)
+    timestamp = str(int(time.time()*1000))
+    text = (timestamp+"GET/trade-api/v2"+path).encode()
+    if isinstance(_kalshi_private, ed25519.Ed25519PrivateKey):
+        signature = _kalshi_private.sign(text)
+    elif isinstance(_kalshi_private, rsa.RSAPrivateKey):
+        signature = _kalshi_private.sign(text, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
+    else:
+        raise ValueError("Unsupported study market key")
+    return {"KALSHI-ACCESS-KEY": key_id, "KALSHI-ACCESS-TIMESTAMP": timestamp,
+            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode()}
+
+
+def kalshi_market_json(path, params=None):
+    """Only market GETs; no orders, no account data, no headers or response bodies logged."""
+    global _kalshi_cooldown, _kalshi_auth_cooldown
+    if path != "/markets" and not re.fullmatch(r"/markets/KX(?:BTC|ETH)15M-[A-Z0-9-]+", path):
+        raise StudyMarketReadError("market endpoint not allowed")
+    if time.monotonic() < _kalshi_cooldown:
+        raise StudyMarketReadDeferred("Kalshi rate-limit cooldown")
+    for attempt in range(2):
+        try:
+            headers = kalshi_market_headers(path)
+        except (ValueError, TypeError, ImportError):
+            headers = {}
+            _kalshi_auth_cooldown = time.monotonic()+120
+            log.warning("Study market-data authentication unavailable; using public read-only REST")
+        try:
+            response = KALSHI_SESSION.get(KALSHI+path, params=params, headers=headers,
+                                          timeout=(3, 7), allow_redirects=False)
+        except requests.RequestException as exc:
+            if attempt == 0:
+                time.sleep(0.6)
+                continue
+            raise StudyMarketReadError(type(exc).__name__) from None
+        status = response.status_code
+        if status == 429:
+            try:
+                wait = max(20, min(300, float(response.headers.get("Retry-After", "30"))))
+            except (ValueError, TypeError):
+                wait = 30
+            _kalshi_cooldown = time.monotonic()+wait
+            log.warning("Study Kalshi HTTP 429; deferring read requests for %.0fs", wait)
+            raise StudyMarketReadDeferred("HTTP 429")
+        if status in (401, 403) and headers and attempt == 0:
+            _kalshi_auth_cooldown = time.monotonic()+120
+            log.warning("Study authenticated market read HTTP %s; trying public read-only REST", status)
+            continue
+        if status in (500, 502, 503, 504) and attempt == 0:
+            time.sleep(0.6)
+            continue
+        if status != 200:
+            raise StudyMarketReadError("HTTP "+str(status))
+        try:
+            data = response.json()
+        except ValueError:
+            if attempt == 0:
+                time.sleep(0.6)
+                continue
+            raise StudyMarketReadError("invalid JSON") from None
+        if not isinstance(data, dict):
+            raise StudyMarketReadError("invalid market payload")
+        return data
+    raise StudyMarketReadError("market read exhausted")
+
+
+def refresh_market_cache(cache):
+    for asset in SERIES:
+        try:
+            started = time.time()
+            candles, spot, imbalance = kraken_data(asset)
+            if len(candles) < 25 or not math.isfinite(spot) or spot <= 0:
+                raise ValueError("Invalid Kraken snapshot")
+            # Use request start as a conservative lower bound of the quote freshness.
+            cache[asset] = ((candles, spot, imbalance), started)
+            log.info("Study refreshed %s Kraken data: %d closed candles", asset, len(candles))
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, StopIteration) as exc:
+            log.warning("Study %s market refresh unavailable (%s)", asset, type(exc).__name__)
+            previous = cache.get(asset)
+            if not previous or time.time()-previous[1] > 90:
+                cache.pop(asset, None)
+
+
+def market_scan_health(asset, ok, detail):
+    now = time.monotonic()
+    previous = _market_health.get(asset)
+    if previous is None or previous[0] != ok or now-previous[1] >= 60:
+        log.log(logging.INFO if ok else logging.WARNING, "Study %s Kalshi %s: %s",
+                asset, "scan OK" if ok else "scan deferred", detail)
+        _market_health[asset] = (ok, now)
 
 def connect(path=DB):
     path = Path(path)
@@ -207,8 +323,15 @@ def kraken_data(asset):
     return candles, spot, imbalance
 
 def markets(asset):
-    data = get_json(KALSHI+"/markets", {"series_ticker":SERIES[asset],"status":"open","limit":100})
-    return [m for m in data.get("markets",[]) if str(m.get("ticker","")).startswith(SERIES[asset]+"-")]
+    data = kalshi_market_json("/markets", {"series_ticker":SERIES[asset],"status":"open","limit":100})
+    entries = data.get("markets")
+    if not isinstance(entries, list):
+        raise StudyMarketReadError("missing markets list")
+    now = time.time()
+    return [m for m in entries if isinstance(m, dict)
+            and str(m.get("ticker","")).startswith(SERIES[asset]+"-")
+            and stamp(m.get("open_time")) is not None and stamp(m.get("close_time")) is not None
+            and stamp(m.get("open_time")) <= now < stamp(m.get("close_time"))]
 
 def ask_price(m, direction):
     value = m.get("yes_ask_dollars" if direction=="UP" else "no_ask_dollars")
@@ -283,7 +406,9 @@ def settle(db, now):
     changed = False
     for row in pending:
         try:
-            m = get_json(KALSHI+"/markets/"+row["ticker"]).get("market",{})
+            m = kalshi_market_json("/markets/"+row["ticker"]).get("market",{})
+            if not isinstance(m, dict) or m.get("ticker") != row["ticker"]:
+                continue
             result = str(m.get("result") or "").lower()
             if result not in ("yes","no"):
                 continue
@@ -292,8 +417,10 @@ def settle(db, now):
             db.commit()
             changed = True
             log.info("Study settled %s official=%s",row["ticker"],result.upper())
-        except (requests.RequestException, ValueError, KeyError):
-            log.warning("Could not settle %s",row["ticker"])
+        except StudyMarketReadDeferred:
+            break
+        except (StudyMarketReadError, requests.RequestException, ValueError, KeyError) as exc:
+            log.warning("Study official settlement deferred for %s (%s)", row["ticker"], type(exc).__name__)
     if changed:
         evaluate_hypotheses(db)
 
@@ -768,24 +895,24 @@ def main():
             discover_video_feed(db,now)
             study_youtube(db,now)
             study_local_material(db,now)
-            if now-last_market>=60:
-                for asset in SERIES:
-                    try:
-                        if asset not in cache:
-                            log.info("Study refreshing live market data for %s",asset)
-                        cache[asset]=(kraken_data(asset),time.time())
-                    except (requests.RequestException,ValueError,KeyError,StopIteration):
-                        log.warning("%s market data unavailable",asset)
-                        cache.pop(asset,None)
-                last_market=now
+            market_now = time.time()
+            if market_now-last_market>=60:
+                refresh_market_cache(cache)
+                last_market = market_now
             for asset, (data, captured) in list(cache.items()):
-                if now-captured>90:
+                if time.time()-captured>90:
+                    cache.pop(asset,None)
                     continue
                 try:
-                    for market in markets(asset):
-                        record_observation(db,asset,market,data,time.time())
-                except (requests.RequestException,ValueError,KeyError):
-                    log.warning("%s Kalshi scan unavailable",asset)
+                    found = markets(asset)
+                    market_scan_health(asset, True, "%d active markets" % len(found))
+                except StudyMarketReadError as exc:
+                    market_scan_health(asset, False, str(exc))
+                    continue
+                for market in found:
+                    if time.time()-captured>90:
+                        break
+                    record_observation(db,asset,market,data,time.time())
             if now-last_settle>=60:
                 settle(db,now)
                 train_if_ready(db,now)
