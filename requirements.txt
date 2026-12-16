@@ -1,2 +1,4 @@
 requests>=2.31,<3
 Pillow>=10.1,<13
+websocket-client>=1.8,<2
+cryptography>=43,<47
