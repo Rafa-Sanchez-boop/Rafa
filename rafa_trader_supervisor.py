@@ -20,6 +20,8 @@ def main():
     core = subprocess.Popen([sys.executable, "-u", "kalshi_bot.py"])
     study = None
     paper = None
+    dashboard = None
+    dashboard_retry = 0
     paper_retry = 0
     retry_at = 0
     try:
@@ -55,12 +57,25 @@ def main():
                 except OSError:
                     log.exception('Could not start independent paper process')
                 paper_retry = time.monotonic() + 60
+            dash_enabled = paper_enabled and paper is not None and paper.poll() is None and bool(os.getenv('RAFA_AUTO_DASHBOARD_URL'))
+            if not dash_enabled and dashboard and dashboard.poll() is None:
+                dashboard.terminate()
+                try: dashboard.wait(timeout=5)
+                except subprocess.TimeoutExpired: dashboard.kill()
+                dashboard = None
+            if dash_enabled and (dashboard is None or dashboard.poll() is not None) and time.monotonic() >= dashboard_retry:
+                try:
+                    dashboard = subprocess.Popen([sys.executable, '-u', 'rafa_auto_dashboard.py'])
+                    log.info('Independent private Rafa Auto dashboard publisher started')
+                except OSError:
+                    log.exception('Could not start dashboard publisher')
+                dashboard_retry = time.monotonic() + 60
             time.sleep(2)
     finally:
-        for child in (paper, study, core):
+        for child in (dashboard, paper, study, core):
             if child and child.poll() is None:
                 child.terminate()
-        for child in (paper, study, core):
+        for child in (dashboard, paper, study, core):
             if child and child.poll() is None:
                 try:
                     child.wait(timeout=15)
