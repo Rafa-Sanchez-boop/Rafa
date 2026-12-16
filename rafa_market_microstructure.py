@@ -133,6 +133,9 @@ class MarketFeed:
             threading.Thread(target=self._kalshi_loop, daemon=True, name="rafa-kalshi-ws").start()
         else:
             log.info("Kalshi depth REST fallback: read WebSocket credentials not configured")
+        if os.getenv("RAFA_MARKET_RELAY_SECRET") and os.getenv("RAFA_MARKET_RELAY_SITES_AUTH"):
+            threading.Thread(target=self._panel_relay_loop, daemon=True, name="rafa-panel-book-relay").start()
+            log.info("Panel market-data relay started; public data only")
         log.info("Rafa read-only market feed and shadow execution audit started")
 
     def set_tickers(self, tickers):
@@ -279,6 +282,80 @@ class MarketFeed:
             if not rollover:
                 time.sleep(delay)
                 delay = min(60, delay*2)
+
+    def _panel_relay_payload(self):
+        """Export only sequence-checked, fresh public WebSocket observations."""
+        now = time.time()
+        payload = {"sentAt": int(now * 1000), "spot": {}, "books": {}}
+        with self.lock:
+            spots = dict(self.spots)
+            tickers = self.tickers
+        for asset in ("BTC", "ETH"):
+            item = spots.get(asset+"/USD")
+            if item:
+                price, event, received = item
+                if -1 <= now-event <= 4 and 0 <= now-received <= 4:
+                    payload["spot"][asset] = {"price": float(price), "eventAt": int(event * 1000),
+                                               "receivedAt": int(received * 1000)}
+            prefix = "KX"+asset+"15M-"
+            candidates = [t for t in tickers if t.startswith(prefix)]
+            # Do not guess which of overlapping markets is the active one.
+            if len(candidates) != 1:
+                continue
+            ticker = candidates[0]
+            entry = self._book(ticker, ws_only=True)
+            if entry and now-entry[2] <= 4:
+                book, _, received = entry
+                payload["books"][asset] = {
+                    "ticker": ticker, "receivedAt": int(received * 1000),
+                    "book": {"yes_dollars": [[str(p), str(q)] for p, q in sorted(book["yes"].items(), reverse=True)[:100]],
+                             "no_dollars": [[str(p), str(q)] for p, q in sorted(book["no"].items(), reverse=True)[:100]]}}
+        return payload if payload["spot"] or payload["books"] else None
+
+    def _panel_relay_loop(self):
+        # Dedicated data bridge, not an execution or strategy channel.
+        # Destination is fixed; never follow redirects or transmit Kalshi keys.
+        url = "https://rafa-panel-auto-trader.sapphirecrumb32.chatgpt.site/api/market-relay"
+        secret = os.environ.get("RAFA_MARKET_RELAY_SECRET", "")
+        site_auth = os.environ.get("RAFA_MARKET_RELAY_SITES_AUTH", "")
+        if not secret or not site_auth:
+            return
+        headers = {"X-Rafa-Market-Relay": secret,
+                   "OAI-Sites-Authorization": "Bearer " + site_auth}
+        http = requests.Session()
+        last_status, last_logged = None, 0
+        while True:
+            started = time.monotonic()
+            delay = 3.0
+            try:
+                payload = self._panel_relay_payload()
+                if payload:
+                    response = http.post(url, headers=headers, json=payload,
+                                         timeout=(2,3), allow_redirects=False)
+                    status = response.status_code
+                    if status == 200:
+                        result = response.json()
+                        if result.get("ok"):
+                            if last_status != "ok" or started-last_logged>=60:
+                                log.info("Panel market-data relay OK: %s WS books, %s WS spots; no orders",
+                                         result.get("books", 0), result.get("spots", 0))
+                                last_logged = started
+                            last_status = "ok"
+                        else:
+                            status = "invalid response"
+                    if status != 200:
+                        if status != last_status or started-last_logged>=60:
+                            log.warning("Panel market-data relay unavailable (%s); panel retains REST fallback", status)
+                            last_logged = started
+                        last_status = status
+                        delay = 30 if status in (401,403,429) else 6
+            except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+                if last_status != type(exc).__name__ or started-last_logged>=60:
+                    log.warning("Panel market-data relay unavailable (%s); panel retains REST fallback",type(exc).__name__)
+                    last_logged = started
+                last_status = type(exc).__name__
+                delay = 6
+            time.sleep(max(0.5, delay-(time.monotonic()-started)))
 
     def _rest_loop(self):
         http = requests.Session()
