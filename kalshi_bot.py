@@ -11,6 +11,9 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import requests
 import btc_assistant
+from rafa_market_microstructure import MarketFeed
+
+market_feed = MarketFeed()
 
 BASE = "https://external-api.kalshi.com/trade-api/v2"
 SERIES = os.getenv("KALSHI_SERIES", "KXBTC15M")
@@ -107,14 +110,16 @@ def kraken_trend(now):
     """Refresh the BTC/USD reference price and retain price samples only."""
     global kraken_last_quote
     try:
-        response = http.get(KRAKEN_URL, params={"pair": "XBTUSD"}, timeout=10)
-        response.raise_for_status()
-        payload = response.json()
-        if payload.get("error") or not payload.get("result"):
-            log.warning("Kraken returned no valid BTC/USD ticker")
-            return None
-        item = next(iter(payload["result"].values()))
-        price = dec(item["c"][0])
+        price = market_feed.spot("BTC")
+        if price is None:
+            response = http.get(KRAKEN_URL, params={"pair": "XBTUSD"}, timeout=10)
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("error") or not payload.get("result"):
+                log.warning("Kraken returned no valid BTC/USD ticker")
+                return None
+            item = next(iter(payload["result"].values()))
+            price = dec(item["c"][0])
         if price is None or price <= 0:
             return None
         kraken_last_quote = (now, price)
@@ -133,13 +138,15 @@ def eth_kraken_trend(now):
     """Compare Kraken ETH/USD trades at least 60 seconds apart."""
     global eth_kraken_last_quote
     try:
-        response = http.get(KRAKEN_URL, params={"pair": "XETHZUSD"}, timeout=10)
-        response.raise_for_status()
-        payload = response.json()
-        if payload.get("error") or not payload.get("result"):
-            return None
-        item = next(iter(payload["result"].values()))
-        price = dec(item["c"][0])
+        price = market_feed.spot("ETH")
+        if price is None:
+            response = http.get(KRAKEN_URL, params={"pair": "XETHZUSD"}, timeout=10)
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("error") or not payload.get("result"):
+                return None
+            item = next(iter(payload["result"].values()))
+            price = dec(item["c"][0])
         if price is None or price <= 0:
             return None
         eth_kraken_last_quote = (now, price)
@@ -604,6 +611,10 @@ def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
     return delivered
 
 def quote(m):
+    # Only a fresh, sequence-checked WebSocket book for this exact active ticker.
+    live = market_feed.quote(m.get("ticker", ""))
+    if live is not None:
+        return live
     bid, ask = dec(m.get("yes_bid_dollars")), dec(m.get("yes_ask_dollars"))
     if bid is None or ask is None or not (Decimal(0) < bid <= ask < Decimal(1)):
         return None
@@ -4639,6 +4650,17 @@ def scan(predictions_enabled=True):
             prepare_btc_opening_context(db, now)
             sync_dashboard(db, now)
         return
+    # Read-only market feed follows exactly the active BTC/ETH markets.
+    active_tickers = []
+    for data, series, is_eth in ((payload, SERIES, False), (eth_payload, ETH_SERIES, True)):
+        for market in (data or {}).get("markets", []):
+            ticker = market.get("ticker", "")
+            opened, closes = ts(market.get("open_time")), ts(market.get("close_time"))
+            if (isinstance(ticker, str) and ticker.startswith(series + "-")
+                    and opened is not None and closes is not None and opened <= now < closes
+                    and ((abs((closes-opened)-900) <= 60) if is_eth else (closes-opened <= 960))):
+                active_tickers.append(ticker)
+    market_feed.set_tickers(active_tickers)
     # Keep spot histories fresh for learned feature vectors and combo price projections.
     kraken_trend(now)  # Spot prices confirm combo legs; they do not alter individual BTC signals.
     eth_kraken_trend(now)
@@ -4687,6 +4709,10 @@ def scan(predictions_enabled=True):
                 open_eth.append(market)
                 if predictions_enabled and q:
                     monitor_extreme_reversal(db, market, now, opened, closes, q[2])
+        try:
+            market_feed.audit(db, now)
+        except Exception:
+            log.exception("Read-only execution shadow audit unavailable; signals unchanged")
         monitor_streak_combo_signals(db, now, open_btc, open_eth)
         for btc_market in open_btc:
             btc_close = ts(btc_market.get("close_time"))
