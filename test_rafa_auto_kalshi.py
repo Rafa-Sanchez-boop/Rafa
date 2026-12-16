@@ -30,7 +30,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.db.execute('select count(*) from positions').fetchone()[0],0)
         self.assertEqual(self.db.execute('select decision from decisions').fetchone()[0],'OMITIDA')
     def test_old_and_no_liquidity(self):
-        a.enter(self.db,s(issued=NOW-50),NOW,m)
+        a.enter(self.db,s(issued=NOW-a.SIGNAL_MAX_AGE-1),NOW,m)
         a.enter(self.db,s(id='b'),NOW,lambda t:m(t,size=0))
         self.assertEqual(self.db.execute('select count(*) from positions').fetchone()[0],0)
     def test_official_results(self):
@@ -55,6 +55,55 @@ class Tests(unittest.TestCase):
         self.assertEqual(a.fee(100,50),175)
         self.assertEqual(a.fee(1,50),2)
         self.assertEqual(a.risk_budget(self.db,NOW),a.MAX_EXPOSURE)
+    def test_resize_after_loss_without_raising_daily_limit(self):
+        # Compare the $100 configured cap with $95.28 actual daily room.
+        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-5472))
+        self.assertEqual(a.risk_budget(self.db,NOW),9528)
+        a.enter(self.db,s(kind='INDIVIDUAL',legs=[(BTC,'UP')]),NOW,lambda t:m(t,size=1000))
+        p=self.db.execute("SELECT qty,entry,entry_fee FROM positions WHERE id!='prior'").fetchone()
+        self.assertIsNotNone(p)
+        self.assertLessEqual(p["qty"]*p["entry"]+p["entry_fee"],9528)
+        self.assertGreater(p["qty"]*p["entry"]+p["entry_fee"],9400)
+        self.assertIn("tamaño ajustado", self.db.execute("SELECT reason FROM decisions").fetchone()[0])
+        self.assertEqual(a.stats(self.db)[4],p["qty"]*p["entry"]+p["entry_fee"])
+
+    def test_combo_resized_both_legs_and_fee(self):
+        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-5472))
+        a.enter(self.db,s(),NOW,lambda t:m(t,size=1000))
+        p=self.db.execute("SELECT qty,entry,entry_fee FROM positions WHERE closed IS NULL").fetchall()
+        self.assertEqual(len(p),2)
+        self.assertTrue(all(x["qty"]*x["entry"]+x["entry_fee"]<=4764 for x in p))
+        self.assertLessEqual(a.stats(self.db)[4],9528)
+
+    def test_full_daily_limit_blocks_every_entry(self):
+        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-a.DAILY_RISK))
+        a.enter(self.db,s(),NOW,m)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM positions WHERE closed IS NULL").fetchone()[0],0)
+        self.assertIn("riesgo diario restante $0.00",self.db.execute("SELECT reason FROM decisions").fetchone()[0])
+
+    def test_distinct_price_spread_and_age(self):
+        a.enter(self.db,s(id='price'),NOW,lambda t:m(t,76,77))
+        a.enter(self.db,s(id='spread'),NOW,lambda t:m(t,40,48))
+        a.enter(self.db,s(id='stale',issued=NOW-61),NOW,m)
+        results=dict(self.db.execute("SELECT id,reason FROM decisions").fetchall())
+        self.assertIn("ask 77¢",results['price'])
+        self.assertIn("spread 8¢",results['spread'])
+        self.assertIn("61.0s > 60s",results['stale'])
+
+    def test_signal_45_seconds_still_fresh_and_close_guard(self):
+        a.enter(self.db,s(issued=NOW-45),NOW,m)
+        self.assertEqual(self.db.execute("SELECT decision FROM decisions").fetchone()[0],"COMPRADA")
+        late=lambda t:dict(m(t),close_time=iso(NOW+20),open_time=iso(NOW-880))
+        a.enter(self.db,s(kind='INDIVIDUAL',id='late',legs=[(BTC,'UP')]),NOW,late)
+        self.assertIn("cierre demasiado próximo",self.db.execute("SELECT reason FROM decisions WHERE id='late'").fetchone()[0])
+
+    def test_quantity_exact_maximum(self):
+        for price in (1,17,52,75):
+            for budget in (1,25,99,100,4764,9528,10000):
+                qty=a.affordable_quantity(100000,price,budget)
+                self.assertLessEqual(qty*price+a.fee(qty,price),budget)
+                self.assertGreater((qty+1)*price+a.fee(qty+1,price),budget)
+
     def test_readonly(self):
         with tempfile.TemporaryDirectory() as d:
             p=os.path.join(d,'source.sqlite');x=sqlite3.connect(p);x.execute('create table x(y)');x.close()
@@ -62,3 +111,4 @@ class Tests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):r.execute('insert into x values(1)')
             r.close()
 if __name__=='__main__':unittest.main()
+

@@ -19,8 +19,9 @@ DAILY_RISK = 15000
 MAX_ASK = 75
 MAX_SPREAD = 6
 MIN_ENTRY_SECONDS = 30
-SIGNAL_MAX_AGE = 35
-VERSION = "paper-v1"
+SIGNAL_MAX_AGE = 60  # original prediction age, never reset at ingestion
+SIGNAL_LOOKBACK = 75  # log recently expired signals; never trade past SIGNAL_MAX_AGE
+VERSION = "paper-v1.1"
 SERIES = (os.getenv("KALSHI_SERIES", "KXBTC15M"), os.getenv("KALSHI_ETH_SERIES", "KXETH15M"))
 PHASES = ("LEARNED", "EARLY_ENTRY", "FALSE_IMPULSE", "OPEN_IMPULSE", "MID_5M", "EARLY_5M", "LAST_5M")
 SIDES = {"UP": "yes", "DOWN": "no"}
@@ -118,21 +119,46 @@ def stats(db,kind=None):
 
 def notice(db,key,msg):
     db.execute("INSERT OR IGNORE INTO notices(id,message) VALUES(?,?)",(key,msg))
-def risk_budget(db,now):
-    # Conservative daily cap: losses realized on any day positions closed today + all open principal.
+def risk_components(db,now):
+    # Gross realized losses on the UTC day + worst-case open principal.
+    # Winners do not refill the daily loss allowance.
     start=datetime.fromisoformat(day(now)).replace(tzinfo=timezone.utc).timestamp()
     loss=db.execute("SELECT COALESCE(SUM(-net),0) FROM positions WHERE closed>=? AND net<0",(start,)).fetchone()[0]
     _,_,_,cash,reserved=stats(db)
-    return max(0,min(cash,MAX_EXPOSURE-reserved,DAILY_RISK-loss-reserved))
+    exposure_remaining=max(0,MAX_EXPOSURE-reserved)
+    daily_remaining=max(0,DAILY_RISK-loss-reserved)
+    return dict(cash=cash,reserved=reserved,loss=loss,exposure_remaining=exposure_remaining,
+                daily_remaining=daily_remaining,available=max(0,min(cash,exposure_remaining,daily_remaining)))
+
+def risk_budget(db,now):
+    return risk_components(db,now)["available"]
+
+def risk_reason(risk):
+    return ("Riesgo disponible "+money(risk["available"])+" · saldo "+money(risk["cash"])+
+            " · exposición restante "+money(risk["exposure_remaining"])+
+            " · riesgo diario restante "+money(risk["daily_remaining"]))
+
+def affordable_quantity(size,ask,budget):
+    # Exact cents, with the rounded-up taker fee inside the allotted budget.
+    lo,hi=0,min(size,max(0,budget)//ask)
+    while lo<hi:
+        mid=(lo+hi+1)//2
+        if mid*ask+fee(mid,ask)<=budget: lo=mid
+        else: hi=mid-1
+    return lo
+
 
 def enter(db,s,now,get_market=market):
     if db.execute("SELECT 1 FROM decisions WHERE id=?",(s["id"],)).fetchone(): return
     def reject(why): decide(db,s,now,"OMITIDA",why)
-    if not 0<=now-s["issued"]<=SIGNAL_MAX_AGE: return reject("Señal vencida")
+    age=now-s["issued"]
+    if age<0: return reject("Marca temporal futura; no se ejecuta")
+    if age>SIGNAL_MAX_AGE: return reject(f"Señal vencida: {age:.1f}s > {SIGNAL_MAX_AGE}s")
     if len(s["legs"])!=(2 if s["kind"]=="COMBO" else 1): return reject("Número de patas inválido")
-    leg_budget=LEG_BUDGET//len(s["legs"])
+    initial_risk=risk_components(db,now)
+    if initial_risk["available"]<=0: return reject("Límite de riesgo o saldo virtual: "+risk_reason(initial_risk))
     started=time.monotonic()
-    plans=[]
+    quotes=[]
     for ticker,direction in s["legs"]:
         side=SIDES.get(direction)
         if not side or not any(ticker.startswith(x+"-") for x in SERIES): return reject("Dirección/serie inválida")
@@ -146,21 +172,34 @@ def enter(db,s,now,get_market=market):
         q=top(m,side)
         if not q: return
         bid,ask,_,size=q
-        if ask>MAX_ASK or ask-bid>MAX_SPREAD: return reject("Precio tardío o spread amplio")
-        qty=min(size,leg_budget//ask)
-        while qty>0 and qty*ask+fee(qty,ask)>leg_budget: qty-=1
-        if qty<=0: return reject("Liquidez o presupuesto insuficiente")
-        plans.append((ticker,side,qty,ask,fee(qty,ask),close))
+        if ask>MAX_ASK: return reject(f"Precio tardío: {ticker} {direction} ask {ask}¢ > máximo {MAX_ASK}¢")
+        if ask-bid>MAX_SPREAD: return reject(f"Spread amplio: {ticker} {direction} spread {ask-bid}¢ > máximo {MAX_SPREAD}¢ (bid {bid}¢ / ask {ask}¢)")
+        if size<=0: return reject(f"Liquidez insuficiente: {ticker} {direction} sin profundidad al ask")
+        quotes.append((ticker,side,size,ask,close))
     elapsed=time.monotonic()-started
-    if elapsed>6 or now+elapsed-s["issued"]>SIGNAL_MAX_AGE or any(c-now-elapsed<MIN_ENTRY_SECONDS for *_,c in plans):
-        return reject("Cotización o señal vencida durante verificación")
+    if elapsed>6: return reject(f"Cotización vencida durante verificación: {elapsed:.1f}s > 6s")
+    if now+elapsed-s["issued"]>SIGNAL_MAX_AGE: return reject(f"Señal vencida durante verificación: {now+elapsed-s['issued']:.1f}s > {SIGNAL_MAX_AGE}s")
+    if any(c-now-elapsed<MIN_ENTRY_SECONDS for *_,c in quotes): return reject("Cierre demasiado próximo durante verificación")
     now+=elapsed
+    # Size at the END of verification against the actual available risk. In
+    # a combo both legs must fit within equal shares; never buy only one.
+    current_risk=risk_components(db,now)
+    total_budget=min(LEG_BUDGET,current_risk["available"])
+    leg_budget=total_budget//len(quotes)
+    plans=[]
+    for ticker,side,size,ask,close in quotes:
+        qty=affordable_quantity(size,ask,leg_budget)
+        if qty<=0:
+            return reject(f"Presupuesto efectivo insuficiente: {ticker} {side.upper()} requiere al menos {money(ask+fee(1,ask))}; disponible por pata {money(leg_budget)} · "+risk_reason(current_risk))
+        plans.append((ticker,side,qty,ask,fee(qty,ask),close))
     cost=sum(q*p+f for _,_,q,p,f,_ in plans)
-    if cost>risk_budget(db,now): return reject("Límite de riesgo o saldo virtual")
+    if cost>total_budget: return reject("Límite de riesgo o saldo virtual: "+risk_reason(current_risk))
     db.execute("INSERT INTO groups(id,kind,issued,opened,version,day,principal) VALUES(?,?,?,?,?,?,?)",(s["id"],s["kind"],s["issued"],now,s["version"],day(now),cost))
     for ticker,side,qty,ask,f,close in plans:
         db.execute("INSERT INTO positions(id,group_id,ticker,side,qty,entry,entry_fee,close_at,opened) VALUES(?,?,?,?,?,?,?,?,?)",(s["id"]+"|"+ticker,s["id"],ticker,side,qty,ask,f,close,now))
-    decide(db,s,now,"COMPRADA","Ejecución virtual al ask mostrado, profundidad suficiente")
+    note=f"Ejecución virtual por {money(cost)} / presupuesto efectivo {money(total_budget)} al ask mostrado"
+    if total_budget<LEG_BUDGET: note+=" (tamaño ajustado al riesgo restante)"
+    decide(db,s,now,"COMPRADA",note)
     notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
         "\n".join(f"{t.split('-')[0]} {'UP' if side=='yes' else 'DOWN'} · {q} contratos a {money(p)}" for t,side,q,p,f,c in plans)+f"\nCoste estimado: {money(cost)} (comisiones incluidas)\nNo es una orden real.")
 
@@ -218,14 +257,14 @@ def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
     db=init();start=float(db.execute("SELECT v FROM meta WHERE k='start'").fetchone()[0])
     with db: notice(db,"startup-paper-v1","🤖 RAFA AUTO KALSHI PRO · SIMULACIÓN ACTIVADA\nSaldo inicial virtual: $5,000.\nSeguimiento de señales originales BTC/ETH y combos últimos 3 min.\nCompra, venta y liquidación simuladas. Ninguna orden real.")
-    LOG.info("RAFA AUTO KALSHI PAPER active · initial virtual USD 5000 · no real orders")
+    LOG.info("RAFA AUTO KALSHI PAPER active · %s · initial virtual USD 5000 · no real orders · max signal age %ss · adaptive risk sizing",VERSION,SIGNAL_MAX_AGE)
     last_report=0
     while True:
         now=time.time()
         try:
             with db: manage(db,now)
             try:
-                with closing(source_open()) as src: candidates=signals(src,max(start,now-60))
+                with closing(source_open()) as src: candidates=signals(src,max(start,now-SIGNAL_LOOKBACK))
             except sqlite3.Error:
                 candidates=[]
                 LOG.warning("Paper waiting for Rafa predictions database")
@@ -239,3 +278,4 @@ def main():
         time.sleep(3)
 
 if __name__=="__main__": main()
+
