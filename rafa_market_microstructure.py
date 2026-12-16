@@ -208,7 +208,9 @@ class MarketFeed:
         now = time.time() if now is None else now
         kind = message.get("type")
         if kind == "error":
-            raise ValueError("Kalshi subscription error")
+            code = message.get("msg", {}).get("code")
+            code = code if isinstance(code, int) else "unspecified"
+            raise ValueError("Kalshi subscription error code "+str(code))
         if kind not in ("orderbook_snapshot", "orderbook_delta"):
             return
         m = message.get("msg", {})
@@ -226,6 +228,10 @@ class MarketFeed:
             if kind == "orderbook_snapshot":
                 yes = m.get("yes_dollars_fp", m.get("yes_dollars"))
                 no = m.get("no_dollars_fp", m.get("no_dollars"))
+                # Empty sides at market transitions may be omitted/null; they
+                # have no executable depth, but aren't a connection failure.
+                yes = [] if yes is None else yes
+                no = [] if no is None else no
                 if not isinstance(yes, list) or not isinstance(no, list):
                     raise ValueError("Invalid snapshot")
                 self.ws_books[ticker] = ({"yes": levels(yes), "no": levels(no)}, now)
@@ -234,8 +240,13 @@ class MarketFeed:
                     raise ValueError("Delta without snapshot")
                 book, _ = self.ws_books[ticker]
                 side, price, delta = m.get("side"), num(m.get("price_dollars")), num(m.get("delta_fp"))
-                if side not in book or price is None or delta is None or not 0 < price < 1:
+                if side not in book or price is None or delta is None or not 0 <= price <= 1:
                     raise ValueError("Invalid delta")
+                # End-point prices are not executable in this simulator. Keep
+                # sequence continuity without adding them to the price ladder.
+                if price in (D(0),D(1)):
+                    self.seq[sid] = seq
+                    return
                 updated = book[side].get(price, D(0)) + delta
                 if updated < 0:
                     raise ValueError("Negative depth")
@@ -260,7 +271,6 @@ class MarketFeed:
                 ws = websocket.create_connection(KALSHI_WS, header=self._headers(), timeout=3)
                 ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": list(tickers)}}))
                 log.info("Kalshi read-only WebSocket connected")
-                delay = 2
                 while True:
                     with self.lock:
                         if self.tickers != tickers:
@@ -268,11 +278,16 @@ class MarketFeed:
                             break
                     try:
                         self._accept_kalshi(json.loads(ws.recv()))
+                        with self.lock:
+                            if any(ladders(b, "UP") for b, _ in self.ws_books.values()):
+                                delay = 2
                     except websocket.WebSocketTimeoutException:
                         # No valid fresh update means REST is used; heartbeat is not a quote.
                         continue
             except Exception as exc:
-                log.warning("Kalshi WebSocket fallback to REST (%s)", type(exc).__name__)
+                safe_reasons = {"Missing sequence","Sequence gap","Invalid snapshot","Delta without snapshot","Invalid delta","Negative depth"}
+                reason = str(exc) if isinstance(exc, ValueError) and (str(exc) in safe_reasons or str(exc).startswith("Kalshi subscription error code ")) else type(exc).__name__
+                log.warning("Kalshi WebSocket fallback to REST (%s)", reason)
             finally:
                 with self.lock:
                     self.ws_books.clear()
@@ -336,11 +351,12 @@ class MarketFeed:
                     if status == 200:
                         result = response.json()
                         if result.get("ok"):
-                            if last_status != "ok" or started-last_logged>=60:
+                            current_status = ("ok", result.get("books", 0), result.get("spots", 0))
+                            if (last_status != current_status and (last_status is None or started-last_logged>=10)) or started-last_logged>=60:
                                 log.info("Panel market-data relay OK: %s WS books, %s WS spots; no orders",
                                          result.get("books", 0), result.get("spots", 0))
                                 last_logged = started
-                            last_status = "ok"
+                                last_status = current_status
                         else:
                             status = "invalid response"
                     if status != 200:
