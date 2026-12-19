@@ -3,6 +3,7 @@ import json, logging, os, sqlite3, time
 from contextlib import closing
 from pathlib import Path
 import requests
+import rafa_auto_rr_shadow as rr
 
 LOG=logging.getLogger("rafa-auto-dashboard")
 SOURCE=os.getenv("DB_PATH","/var/data/kalshi_bot.sqlite3")
@@ -52,7 +53,9 @@ def collect(paper_path=PAPER,source_path=SOURCE,now=None):
         if COMBO_ENABLED:
             row=s.execute("SELECT issued_at,close_at,btc_direction,eth_direction,btc_ticker,eth_ticker FROM kalshi_combo_forecasts WHERE alert_sent=1 AND issued_at<=? AND close_at>? ORDER BY issued_at DESC LIMIT 1",(now,now)).fetchone()
             if row:combo=dict(row)
-    return {"schema":1,"sent_at":now,"limits":{"combo_enabled":COMBO_ENABLED,"leg":LEG_BUDGET,"exposure":MAX_EXPOSURE,"daily":DAILY_RISK,"max_ask":MAX_ASK,"stop_cents":MAIN_STOP_CENTS},"account":{"initial":INITIAL,"realized":realized,"available":INITIAL+realized-exposure,"exposure":exposure,"closed":closed,"wins":wins,"net":net},"groups":groups,"markets":markets,"combo":combo,"stats":stats,"last_decision":decision}
+    try: shadow=rr.summary()
+    except (sqlite3.Error,KeyError): shadow=None
+    return {"schema":1,"sent_at":now,"shadow_rr":shadow,"limits":{"combo_enabled":COMBO_ENABLED,"leg":LEG_BUDGET,"exposure":MAX_EXPOSURE,"daily":DAILY_RISK,"max_ask":MAX_ASK,"stop_cents":MAIN_STOP_CENTS},"account":{"initial":INITIAL,"realized":realized,"available":INITIAL+realized-exposure,"exposure":exposure,"closed":closed,"wins":wins,"net":net},"groups":groups,"markets":markets,"combo":combo,"stats":stats,"last_decision":decision}
 
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
@@ -62,6 +65,8 @@ def main():
     if not endpoint.startswith("https://") or not access or not secret:
         LOG.info("Private dashboard publisher disabled: configuration missing")
         return
+    import threading
+    threading.Thread(target=rr.run,name="rafa-rr-shadow",daemon=True).start()
     session=requests.Session()
     last_status=None;last_success=0
     while True:
