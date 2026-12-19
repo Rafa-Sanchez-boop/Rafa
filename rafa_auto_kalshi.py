@@ -13,15 +13,20 @@ BASE = "https://external-api.kalshi.com/trade-api/v2"
 SOURCE = os.getenv("DB_PATH", "/var/data/kalshi_bot.sqlite3")
 DEST = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi.sqlite3")
 INITIAL = 500000  # USD cents, entirely virtual
-LEG_BUDGET = 10000  # Max entry cost for a single asset; combos share this budget.
-MAX_EXPOSURE = 10000
-DAILY_RISK = 15000
+LEG_BUDGET = 30000  # Total virtual cost including fees; both combo legs share this cap.
+MAX_EXPOSURE = 30000  # Cap aggregate open worst-case cost as well.
+MAIN_STOP_CENTS = 20
+LEGACY_STOP_CENTS = 10
+SUPERVISOR_LEG_BUDGET = 10000
+SUPERVISOR_MAX_EXPOSURE = 10000
+SUPERVISOR_DAILY_RISK = 15000
+DAILY_RISK = 100000
 MAX_ASK = 75
 MAX_SPREAD = 6
 MIN_ENTRY_SECONDS = 30
 SIGNAL_MAX_AGE = 60  # original prediction age, never reset at ingestion
 SIGNAL_LOOKBACK = 75  # log recently expired signals; never trade past SIGNAL_MAX_AGE
-VERSION = "paper-v1.1"
+VERSION = "paper-v1.2"
 SERIES = (os.getenv("KALSHI_SERIES", "KXBTC15M"), os.getenv("KALSHI_ETH_SERIES", "KXETH15M"))
 PHASES = ("LEARNED", "EARLY_ENTRY", "FALSE_IMPULSE", "OPEN_IMPULSE", "MID_5M", "EARLY_5M", "LAST_5M")
 SIDES = {"UP": "yes", "DOWN": "no"}
@@ -86,6 +91,8 @@ def init(path=DEST, now=None):
       CREATE TABLE IF NOT EXISTS notices(id TEXT PRIMARY KEY,message TEXT,attempted REAL);
       CREATE INDEX IF NOT EXISTS decisions_date ON decisions(observed);
     """)
+    if "stop_cents" not in {row["name"] for row in db.execute("PRAGMA table_info(positions)")}:
+        db.execute("ALTER TABLE positions ADD COLUMN stop_cents INTEGER NOT NULL DEFAULT 10")
     db.execute("INSERT OR IGNORE INTO meta VALUES('start',?)",(str(time.time() if now is None else now),))
     db.commit()
     return db
@@ -119,14 +126,14 @@ def stats(db,kind=None):
 
 def notice(db,key,msg):
     db.execute("INSERT OR IGNORE INTO notices(id,message) VALUES(?,?)",(key,msg))
-def risk_components(db,now):
+def risk_components(db,now,*,max_exposure=MAX_EXPOSURE,daily_risk=None):
     # Gross realized losses on the UTC day + worst-case open principal.
     # Winners do not refill the daily loss allowance.
     start=datetime.fromisoformat(day(now)).replace(tzinfo=timezone.utc).timestamp()
     loss=db.execute("SELECT COALESCE(SUM(-net),0) FROM positions WHERE closed>=? AND net<0",(start,)).fetchone()[0]
     _,_,_,cash,reserved=stats(db)
-    exposure_remaining=max(0,MAX_EXPOSURE-reserved)
-    daily_remaining=max(0,DAILY_RISK-loss-reserved)
+    exposure_remaining=max(0,max_exposure-reserved)
+    daily_remaining=max(0,(DAILY_RISK if daily_risk is None else daily_risk)-loss-reserved)
     return dict(cash=cash,reserved=reserved,loss=loss,exposure_remaining=exposure_remaining,
                 daily_remaining=daily_remaining,available=max(0,min(cash,exposure_remaining,daily_remaining)))
 
@@ -148,14 +155,14 @@ def affordable_quantity(size,ask,budget):
     return lo
 
 
-def enter(db,s,now,get_market=market):
+def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOSURE,daily_risk=None,stop_cents=MAIN_STOP_CENTS):
     if db.execute("SELECT 1 FROM decisions WHERE id=?",(s["id"],)).fetchone(): return
     def reject(why): decide(db,s,now,"OMITIDA",why)
     age=now-s["issued"]
     if age<0: return reject("Marca temporal futura; no se ejecuta")
     if age>SIGNAL_MAX_AGE: return reject(f"Señal vencida: {age:.1f}s > {SIGNAL_MAX_AGE}s")
     if len(s["legs"])!=(2 if s["kind"]=="COMBO" else 1): return reject("Número de patas inválido")
-    initial_risk=risk_components(db,now)
+    initial_risk=risk_components(db,now,max_exposure=max_exposure,daily_risk=daily_risk)
     if initial_risk["available"]<=0: return reject("Límite de riesgo o saldo virtual: "+risk_reason(initial_risk))
     started=time.monotonic()
     quotes=[]
@@ -183,8 +190,8 @@ def enter(db,s,now,get_market=market):
     now+=elapsed
     # Size at the END of verification against the actual available risk. In
     # a combo both legs must fit within equal shares; never buy only one.
-    current_risk=risk_components(db,now)
-    total_budget=min(LEG_BUDGET,current_risk["available"])
+    current_risk=risk_components(db,now,max_exposure=max_exposure,daily_risk=daily_risk)
+    total_budget=min(leg_cap,current_risk["available"])
     leg_budget=total_budget//len(quotes)
     plans=[]
     for ticker,side,size,ask,close in quotes:
@@ -196,9 +203,9 @@ def enter(db,s,now,get_market=market):
     if cost>total_budget: return reject("Límite de riesgo o saldo virtual: "+risk_reason(current_risk))
     db.execute("INSERT INTO groups(id,kind,issued,opened,version,day,principal) VALUES(?,?,?,?,?,?,?)",(s["id"],s["kind"],s["issued"],now,s["version"],day(now),cost))
     for ticker,side,qty,ask,f,close in plans:
-        db.execute("INSERT INTO positions(id,group_id,ticker,side,qty,entry,entry_fee,close_at,opened) VALUES(?,?,?,?,?,?,?,?,?)",(s["id"]+"|"+ticker,s["id"],ticker,side,qty,ask,f,close,now))
+        db.execute("INSERT INTO positions(id,group_id,ticker,side,qty,entry,entry_fee,close_at,opened,stop_cents) VALUES(?,?,?,?,?,?,?,?,?,?)",(s["id"]+"|"+ticker,s["id"],ticker,side,qty,ask,f,close,now,stop_cents))
     note=f"Ejecución virtual por {money(cost)} / presupuesto efectivo {money(total_budget)} al ask mostrado"
-    if total_budget<LEG_BUDGET: note+=" (tamaño ajustado al riesgo restante)"
+    if total_budget<leg_cap: note+=" (tamaño ajustado al riesgo restante)"
     decide(db,s,now,"COMPRADA",note)
     notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
         "\n".join(f"{t.split('-')[0]} {'UP' if side=='yes' else 'DOWN'} · {q} contratos a {money(p)}" for t,side,q,p,f,c in plans)+f"\nCoste estimado: {money(cost)} (comisiones incluidas)\nNo es una orden real.")
@@ -223,6 +230,9 @@ def close_position(db,p,price,now,reason,settlement=False):
     version=db.execute("SELECT version FROM groups WHERE id=?",(group,)).fetchone()[0]
     LOG.info("%s CLOSED %s net_cents=%s count=%s","SUPERVISOR PAPER" if version=="technical-shadow-v1" else "PAPER",kind,total,n)
 
+def stop_trigger(entry, distance):
+    return max(1 if distance>=20 else 0,entry-distance)
+
 def manage(db,now,get_market=market):
     for p in db.execute("SELECT * FROM positions WHERE closed IS NULL").fetchall():
         m=get_market(p["ticker"])
@@ -238,7 +248,7 @@ def manage(db,now,get_market=market):
         if size<p["qty"]: continue
         net=p["qty"]*(bid-p["entry"])-p["entry_fee"]-fee(p["qty"],bid)
         target=(bid-p["entry"]>=12 and net>0)
-        stop=(bid-p["entry"]<=-10)
+        stop=(bid<=stop_trigger(p["entry"],p["stop_cents"]))
         if target or stop or p["close_at"]-now<=15:
             close_position(db,p,bid,now,"Objetivo" if target else "Stop" if stop else "Salida por tiempo")
 
@@ -413,7 +423,7 @@ def supervisor_paper_step(audit_db, paper_db, now, get_market):
         # Reuses genuine executable quote, freshness, price, spread, size, cash,
         # exposure and daily loss checks. The selector has no power to waive them.
         with paper_db:
-            enter(paper_db,signal,now,get_market)
+            enter(paper_db,signal,now,get_market,leg_cap=SUPERVISOR_LEG_BUDGET,max_exposure=SUPERVISOR_MAX_EXPOSURE,daily_risk=SUPERVISOR_DAILY_RISK,stop_cents=LEGACY_STOP_CENTS)
     # No Telegram notices are sent for this account; do not allow notices to grow.
     with paper_db:
         paper_db.execute("DELETE FROM notices WHERE attempted IS NULL")
@@ -473,7 +483,7 @@ def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
     db=init();start=float(db.execute("SELECT v FROM meta WHERE k='start'").fetchone()[0])
     with db: notice(db,"startup-paper-v1","🤖 RAFA AUTO KALSHI PRO · SIMULACIÓN ACTIVADA\nSaldo inicial virtual: $5,000.\nSeguimiento de señales originales BTC/ETH y combos últimos 3 min.\nCompra, venta y liquidación simuladas. Ninguna orden real.")
-    LOG.info("RAFA AUTO KALSHI PAPER active · %s · initial virtual USD 5000 · no real orders · max signal age %ss · adaptive risk sizing",VERSION,SIGNAL_MAX_AGE)
+    LOG.info("RAFA AUTO KALSHI PAPER active · %s · initial virtual USD 5000 · no real orders · max signal age %ss · adaptive risk sizing · buy max %s · daily risk %s · stop %s cents for new positions",VERSION,SIGNAL_MAX_AGE,money(LEG_BUDGET),money(DAILY_RISK),MAIN_STOP_CENTS)
     last_report=0
     if SUPERVISOR_ENABLED:
         import threading

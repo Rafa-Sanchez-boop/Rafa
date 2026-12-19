@@ -21,7 +21,7 @@ class Tests(unittest.TestCase):
         a.enter(self.db,s(),NOW,m)
         self.assertEqual(self.db.execute('select count(*) from positions').fetchone()[0],2)
         self.assertEqual(self.db.execute('select count(*) from groups').fetchone()[0],1)
-        a.manage(self.db,NOW+8,lambda t:m(t,65,66) if t==BTC else m(t,61,62))
+        a.manage(self.db,NOW+8,lambda t:m(t,65,66) if t==BTC else m(t,69,70))
         n,w,net,cash,reserved=a.stats(self.db,'COMBO')
         self.assertEqual(n,1);self.assertEqual(reserved,0);self.assertEqual(cash,a.INITIAL+net)
         self.assertEqual(w, int(net>0))
@@ -57,7 +57,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(a.risk_budget(self.db,NOW),a.MAX_EXPOSURE)
     def test_resize_after_loss_without_raising_daily_limit(self):
         # Compare the $100 configured cap with $95.28 actual daily room.
-        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-5472))
+        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-90472))
         self.assertEqual(a.risk_budget(self.db,NOW),9528)
         a.enter(self.db,s(kind='INDIVIDUAL',legs=[(BTC,'UP')]),NOW,lambda t:m(t,size=1000))
         p=self.db.execute("SELECT qty,entry,entry_fee FROM positions WHERE id!='prior'").fetchone()
@@ -68,7 +68,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(a.stats(self.db)[4],p["qty"]*p["entry"]+p["entry_fee"])
 
     def test_combo_resized_both_legs_and_fee(self):
-        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-5472))
+        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-90472))
         a.enter(self.db,s(),NOW,lambda t:m(t,size=1000))
         p=self.db.execute("SELECT qty,entry,entry_fee FROM positions WHERE closed IS NULL").fetchall()
         self.assertEqual(len(p),2)
@@ -104,6 +104,48 @@ class Tests(unittest.TestCase):
                 self.assertLessEqual(qty*price+a.fee(qty,price),budget)
                 self.assertGreater((qty+1)*price+a.fee(qty+1,price),budget)
 
+    def test_primary_entry_cap_and_daily_guard(self):
+        self.assertEqual((a.LEG_BUDGET,a.MAX_EXPOSURE,a.DAILY_RISK),(30000,30000,100000))
+        a.enter(self.db,s(kind='INDIVIDUAL',legs=[(BTC,'UP')]),NOW,lambda t:m(t,size=10000))
+        p=self.db.execute("SELECT * FROM positions").fetchone()
+        cost=p["qty"]*p["entry"]+p["entry_fee"]
+        self.assertGreater(cost,29900)
+        self.assertLessEqual(cost,30000)
+        self.assertEqual(p["stop_cents"],20)
+
+    def test_new_stop_and_legacy_position(self):
+        for stop,at_ten in [(None,False),(a.LEGACY_STOP_CENTS,True)]:
+            with self.subTest(stop=stop):
+                db=a.init(":memory:",NOW)
+                a.enter(db,s(kind='INDIVIDUAL',legs=[(BTC,'UP')]),NOW,m,**({} if stop is None else {"stop_cents":stop}))
+                a.manage(db,NOW+8,lambda t:m(t,42,43,size=1000))
+                self.assertEqual(db.execute("SELECT closed IS NOT NULL FROM positions").fetchone()[0],at_ten)
+                a.manage(db,NOW+9,lambda t:m(t,32,33,size=1000))
+                self.assertEqual(db.execute("SELECT reason FROM positions").fetchone()[0],"Stop")
+                db.close()
+
+    def test_existing_positions_migrate_without_rewriting_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=os.path.join(d,"paper.sqlite")
+            db=a.init(path,NOW)
+            db.execute("ALTER TABLE positions DROP COLUMN stop_cents")
+            db.execute("INSERT INTO positions(id,entry,qty) VALUES('prior',52,100)")
+            db.commit()
+            db.close()
+            db=a.init(path,NOW)
+            self.assertEqual(tuple(db.execute("SELECT entry,qty,stop_cents FROM positions").fetchone()),(52,100,10))
+            db.close()
+
+    def test_supervisor_keeps_old_risk_and_stop(self):
+        audit=sqlite3.connect(":memory:")
+        audit.row_factory=sqlite3.Row
+        audit.execute("CREATE TABLE supervisor_choices (selected TEXT, decision TEXT, observed REAL)")
+        audit.execute("INSERT INTO supervisor_choices VALUES(?,?,?)",(a.json.dumps({"ticker":BTC,"direction":"UP","issued":NOW,"closes":NOW+120}),"TEST",NOW))
+        a.supervisor_paper_step(audit,self.db,NOW,lambda t:m(t,size=10000))
+        p=self.db.execute("SELECT qty,entry,entry_fee,stop_cents FROM positions").fetchone()
+        self.assertEqual(p["stop_cents"],10)
+        self.assertLessEqual(p["qty"]*p["entry"]+p["entry_fee"],10000)
+        audit.close()
     def test_readonly(self):
         with tempfile.TemporaryDirectory() as d:
             p=os.path.join(d,'source.sqlite');x=sqlite3.connect(p);x.execute('create table x(y)');x.close()

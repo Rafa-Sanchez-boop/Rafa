@@ -8,3 +8,6 @@ Independent file next to original DB (rafa_auto_kalshi.sqlite3). Private owner T
 
 ## Paper v1.1 (2026-12-16)
 Fixes position sizing after daily realized losses or simultaneous exposure: actual remaining risk, cash and exposure are checked before execution; size is reduced rather than rejecting an otherwise valid $100 plan. Combo legs each receive up to half of the actual budget and must both fit. All original monetary limits, fees, depth, max ask, spread and exit rules remain. Signal age may be up to 60 seconds (was 35) with a newly fetched executable quote, unchanged 6-second verification guard, at least 30 seconds before close, and no historical or duplicate fills. Specific rejection reasons identify price, spread, signal age, liquidity and remaining risk. This is paper only; tests are synthetic and do not establish profitability.
+
+## Paper v1.2
+Main simulation: $300 maximum total entry cost including fees and $300 aggregate exposure; $1,000 UTC daily risk limit continues to count realized losses plus full open cost. New legs use a 20-cent stop distance (at least 1 cent), not a guaranteed exit; existing legs and the independent technical supervisor retain their earlier rules. Take-profit and timed exits are unchanged.

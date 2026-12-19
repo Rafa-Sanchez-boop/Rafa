@@ -16,7 +16,7 @@ def open_read(path):
     return c
 
 def collect(paper_path=PAPER,source_path=SOURCE,now=None):
-    from rafa_auto_kalshi import INITIAL, LEG_BUDGET, MAX_EXPOSURE, DAILY_RISK, MAX_ASK
+    from rafa_auto_kalshi import INITIAL, LEG_BUDGET, MAX_EXPOSURE, DAILY_RISK, MAX_ASK, MAIN_STOP_CENTS, stop_trigger
     now=time.time() if now is None else now
     with closing(open_read(paper_path)) as p:
         p.execute("BEGIN")
@@ -26,7 +26,9 @@ def collect(paper_path=PAPER,source_path=SOURCE,now=None):
         groups=[]
         for row in p.execute("SELECT id,kind,opened,closed,net,principal FROM groups ORDER BY (closed IS NULL) DESC,opened DESC LIMIT 80"):
             g=dict(row)
-            g["legs"]=[dict(l) for l in p.execute("SELECT ticker,side,qty,entry,entry_fee,exit,exit_fee,net,reason,close_at,opened,closed FROM positions WHERE group_id=? ORDER BY ticker",(g["id"],))]
+            g["legs"]=[dict(l) for l in p.execute("SELECT ticker,side,qty,entry,entry_fee,exit,exit_fee,net,reason,close_at,opened,closed,stop_cents FROM positions WHERE group_id=? ORDER BY ticker",(g["id"],))]
+            for leg in g["legs"]:
+                leg["stop_price"]=stop_trigger(leg["entry"],leg["stop_cents"])
             groups.append(g)
         stats={}
         for k in ("COMBO","INDIVIDUAL"):
@@ -49,7 +51,7 @@ def collect(paper_path=PAPER,source_path=SOURCE,now=None):
             markets[asset]={"ticker":latest["ticker"],"observed_at":latest["observed_at"],"points":points}
         row=s.execute("SELECT issued_at,close_at,btc_direction,eth_direction,btc_ticker,eth_ticker FROM kalshi_combo_forecasts WHERE alert_sent=1 AND issued_at<=? AND close_at>? ORDER BY issued_at DESC LIMIT 1",(now,now)).fetchone()
         if row:combo=dict(row)
-    return {"schema":1,"sent_at":now,"account":{"initial":INITIAL,"realized":realized,"available":INITIAL+realized-exposure,"exposure":exposure,"closed":closed,"wins":wins,"net":net},"groups":groups,"markets":markets,"combo":combo,"stats":stats,"last_decision":decision,"limits":{"leg":LEG_BUDGET,"exposure":MAX_EXPOSURE,"daily":DAILY_RISK,"max_ask":MAX_ASK}}
+    return {"schema":1,"sent_at":now,"limits":{"leg":LEG_BUDGET,"exposure":MAX_EXPOSURE,"daily":DAILY_RISK,"max_ask":MAX_ASK,"stop_cents":MAIN_STOP_CENTS},"account":{"initial":INITIAL,"realized":realized,"available":INITIAL+realized-exposure,"exposure":exposure,"closed":closed,"wins":wins,"net":net},"groups":groups,"markets":markets,"combo":combo,"stats":stats,"last_decision":decision}
 
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
