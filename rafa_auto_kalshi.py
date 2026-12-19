@@ -1,6 +1,6 @@
 """Paper-only execution of Rafa's persisted, emitted predictions. No order API or API credentials."""
 from __future__ import annotations
-import logging, os, sqlite3, time, json
+import logging, os, sqlite3, time, json, math
 from decimal import Decimal, ROUND_UP
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -27,7 +27,7 @@ MAX_SPREAD = 6
 MIN_ENTRY_SECONDS = 30
 SIGNAL_MAX_AGE = 60  # original prediction age, never reset at ingestion
 SIGNAL_LOOKBACK = 75  # log recently expired signals; never trade past SIGNAL_MAX_AGE
-VERSION = "paper-v1.3-qualified"
+VERSION = "paper-v1.4-similar"
 PAPER_ENTRY_CAP = 4
 PATTERN_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi_patterns.sqlite3")
 PATTERN_TZ = ZoneInfo("America/Chicago")
@@ -98,6 +98,79 @@ def fixed_winner(db, historical, shadow, now):
     LOG.info("PAPER patrón fijo %s · evidencia %s",key,candidates[key])
     return fixed_winner(db,{}, {},now)
 
+# Same entry-level historical comparison as Panel Auto, using this simulator's
+# native phase labels, its own paper ledger, and public Kraken minute candles.
+MATCH_CACHE={}
+MATCH_SHAPE_TOL=(.30,1.25,.25)
+
+def similar_candles(asset, now):
+    if asset not in ("BTC","ETH"): return []
+    minute=int(now//60)
+    cached=MATCH_CACHE.get(asset)
+    if cached and cached[0]==minute and (cached[1] or now-cached[2]<12): return cached[1]
+    out=[]
+    try:
+        pair="XBTUSD" if asset=="BTC" else "ETHUSD"
+        response=SESSION.get("https://api.kraken.com/0/public/OHLC",params={"pair":pair,"interval":1},timeout=(1.5,2))
+        response.raise_for_status()
+        payload=response.json()
+        if not payload.get("error"):
+            rows=next((v for k,v in payload.get("result",{}).items() if k!="last" and isinstance(v,list)),[])
+            out=[tuple(map(float,b[:5])) for b in rows[-10:] if isinstance(b,list) and len(b)>=5]
+    except (requests.RequestException,ValueError,TypeError,AttributeError): pass
+    MATCH_CACHE[asset]=(minute,out,now)
+    return out
+
+def similar_shape(candles,side,now):
+    clean=[b for b in candles if len(b)==5 and math.isfinite(b[0]) and b[0]+60<=now][-6:]
+    if len(clean)!=6 or now-clean[-1][0]-60>80:return None
+    if any(not all(map(math.isfinite,b)) or b[0]%60 or b[3]<=0 or b[2]<max(b[1],b[4]) or b[3]>min(b[1],b[4]) or (i and b[0]-clean[i-1][0]!=60) for i,b in enumerate(clean)):return None
+    _,o,h,l,c=clean[-1]; size=sum(b[2]-b[3] for b in clean[:-1])/5
+    if h<=l or size<=0:return None
+    sign=1 if side=="yes" else -1
+    return (sign*(c-o)/(h-l),sign*(c-clean[2][4])/size,(min(o,c)-l if sign==1 else h-max(o,c))/(h-l))
+
+def stored_shape(value):
+    try:
+        x=json.loads(value)
+        return x if isinstance(x,list) and len(x)==3 and all(type(v) in (float,int) and math.isfinite(v) for v in x) else None
+    except (ValueError,TypeError):return None
+
+def matched_cases(db,key,ticker,price,close,now,shape,require_shape):
+    rows=db.execute("""SELECT g.id,g.kind,g.opened,g.closed,g.principal,g.net,p.ticker,p.side,p.entry,p.qty,p.close_at,p.reason,f.fingerprint
+        FROM groups g JOIN positions p ON p.group_id=g.id LEFT JOIN paper_similarity_context f ON f.group_id=g.id
+        WHERE g.kind='INDIVIDUAL' AND g.closed>=? AND g.closed<? AND g.principal>0 AND g.net IS NOT NULL
+          AND g.closed>=g.opened AND p.qty>0 AND p.side=? AND p.entry BETWEEN ? AND ?
+          AND p.close_at>g.opened AND p.ticker<>? AND p.stop_cents=?
+        ORDER BY g.closed DESC LIMIT 2000""",(now-30*86400,now,key[1],price-12,price+12,ticker,MAIN_STOP_CENTS))
+    used=set(); matched=[]
+    for row in rows:
+        if row["ticker"] in used or pattern_key(row["kind"],row["id"],row["ticker"],row["side"])!=key:continue
+        if abs((row["close_at"]-row["opened"])-(close-now))>240:continue
+        prior=stored_shape(row["fingerprint"])
+        if prior is None and (require_shape or row["fingerprint"] is not None):continue
+        if prior is not None and any(abs(a-b)>lim for a,b,lim in zip(prior,shape,MATCH_SHAPE_TOL)):continue
+        used.add(row["ticker"]);matched.append(row)
+        if len(matched)>=12:break
+    return matched
+
+def matched_grade(rows,min_cases,min_days):
+    def local_day(r):return datetime.fromtimestamp(r["opened"],PATTERN_TZ).date()
+    wins=[r for r in rows if r["net"]>0]
+    enough=len(rows)>=min_cases and len({local_day(r) for r in rows})>=min_days
+    # Native settlements have no exit fee, and reserve one cent for entry.
+    surplus=sum((r["net"]-r["qty"]*(1 if r["reason"]=="Resultado oficial" else 2))/r["principal"] for r in rows)
+    passing=bool(rows) and len(wins)*3>=len(rows)*2 and len({local_day(r) for r in wins})>=2 and surplus>0
+    return enough,passing,len(wins),len(rows)
+
+def sim_gate(main,shadow,key,ticker,entry,close,now,shape):
+    if not shape:return False,"Similitud: sin velas cerradas recientes; solo sombra"
+    actual=matched_grade(matched_cases(main,key,ticker,entry,close,now,shape,False),3,2)
+    if actual[0] and actual[1]:return True,f"Similitud HISTORIAL {actual[2]}/{actual[3]} positivas"
+    trial=matched_grade(matched_cases(shadow,key,ticker,entry,close,now,shape,True),6,3)
+    if not actual[0] and trial[0] and trial[1]:return True,f"Similitud SOMBRA VALIDADA {trial[2]}/{trial[3]} positivas"
+    return False,f"Similitud: solo sombra; historial {actual[2]}/{actual[3]}, pruebas {trial[2]}/{trial[3]} positivas"
+
 def timestamp(s):
     try: return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
     except (ValueError, AttributeError, TypeError): return None
@@ -153,6 +226,7 @@ def init(path=DEST, now=None):
       CREATE INDEX IF NOT EXISTS positions_open ON positions(closed,ticker);
       CREATE TABLE IF NOT EXISTS notices(id TEXT PRIMARY KEY,message TEXT,attempted REAL);
       CREATE INDEX IF NOT EXISTS decisions_date ON decisions(observed);
+      CREATE TABLE IF NOT EXISTS paper_similarity_context(group_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,reason TEXT);
     """)
     if "stop_cents" not in {row["name"] for row in db.execute("PRAGMA table_info(positions)")}:
         db.execute("ALTER TABLE positions ADD COLUMN stop_cents INTEGER NOT NULL DEFAULT 10")
@@ -219,7 +293,7 @@ def affordable_quantity(size,ask,budget):
     return lo
 
 
-def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOSURE,daily_risk=None,stop_cents=MAIN_STOP_CENTS,entry_cap=None,make_notice=True):
+def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOSURE,daily_risk=None,stop_cents=MAIN_STOP_CENTS,entry_cap=None,make_notice=True,similarity=None,spot_candles=None):
     if db.execute("SELECT 1 FROM decisions WHERE id=?",(s["id"],)).fetchone(): return
     def reject(why): decide(db,s,now,"OMITIDA",why)
     def limit_reached():
@@ -258,6 +332,17 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
     if any(c-now-elapsed<MIN_ENTRY_SECONDS for *_,c in quotes): return reject("Cierre demasiado próximo durante verificación")
     now+=elapsed
     if limit_reached(): return reject(f"Tope de {entry_cap} entradas simuladas hoy · hora Central")
+    fingerprint=None
+    match_note=None
+    if len(quotes)==1:
+        match_ticker,match_side,_,match_price,match_close=quotes[0]
+        fingerprint=similar_shape(spot_candles or [],match_side,now) if spot_candles is not None else None
+        if similarity is not None:
+            key=pattern_key(s["kind"],s["id"],match_ticker,match_side)
+            if key is None:return reject("Similitud: patrón no verificable; solo sombra")
+            passed,match_note=similarity(key,match_ticker,match_price,match_close,now,fingerprint)
+            LOG.info("PAPER %s · %s",s["id"],match_note)
+            if not passed:return reject(match_note)
     # Size at the END of verification against the actual available risk. In
     # a combo both legs must fit within equal shares; never buy only one.
     current_risk=risk_components(db,now,max_exposure=max_exposure,daily_risk=daily_risk)
@@ -274,9 +359,11 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
     db.execute("INSERT INTO groups(id,kind,issued,opened,version,day,principal) VALUES(?,?,?,?,?,?,?)",(s["id"],s["kind"],s["issued"],now,s["version"],day(now),cost))
     for ticker,side,qty,ask,f,close in plans:
         db.execute("INSERT INTO positions(id,group_id,ticker,side,qty,entry,entry_fee,close_at,opened,stop_cents) VALUES(?,?,?,?,?,?,?,?,?,?)",(s["id"]+"|"+ticker,s["id"],ticker,side,qty,ask,f,close,now,stop_cents))
+    if fingerprint is not None:
+        db.execute("INSERT OR IGNORE INTO paper_similarity_context(group_id,fingerprint,reason) VALUES(?,?,?)",(s["id"],json.dumps(fingerprint),match_note))
     note=f"Ejecución virtual por {money(cost)} / presupuesto efectivo {money(total_budget)} al ask mostrado"
     if total_budget<leg_cap: note+=" (tamaño ajustado al riesgo restante)"
-    decide(db,s,now,"COMPRADA",note)
+    decide(db,s,now,"COMPRADA",note+(" · "+match_note if match_note else ""))
     if make_notice: notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
         "\n".join(f"{t.split('-')[0]} {'UP' if side=='yes' else 'DOWN'} · {q} contratos a {money(p)}" for t,side,q,p,f,c in plans)+f"\nCoste estimado: {money(cost)} (comisiones incluidas)\nNo es una orden real.")
 
@@ -565,6 +652,7 @@ def main():
     trained_day=None
     approved={}
     LOG.info("PAPER patrones repetitivos · máximo %s por día Central · investigación separada y sin órdenes",PAPER_ENTRY_CAP)
+    LOG.info("PAPER filtro de similitud activo · activo/dirección, forma de vela, precio y tiempo similares · historial propio")
     if SUPERVISOR_ENABLED:
         import threading
         threading.Thread(target=supervisor_run,name="rafa-experimental-supervisor",daemon=True).start()
@@ -604,15 +692,26 @@ def main():
                     qualified.append((sig,approved[key]))
                 else:
                     with db: decide(db,sig,now,"OMITIDA","Patrón sin ganancia neta repetida y validada; sigue en sombra")
+            def gate_for(*args):
+                if pattern_db is None:return False,"Similitud: memoria en sombra no disponible"
+                return sim_gate(db,pattern_db,*args)
+            def spot_for(sig):
+                stamp=time.time()
+                if not 0<=stamp-sig["issued"]<=SIGNAL_MAX_AGE:return []
+                key=qualify_signal(sig)
+                return similar_candles(key[0],stamp) if key is not None else []
             for sig,_ in sorted(qualified,key=lambda pair:(-pair[1][0],-pair[1][1],pair[0]["issued"],pair[0]["id"])):
-                with db: enter(db,sig,time.time(),entry_cap=PAPER_ENTRY_CAP)
+                if db.execute("SELECT 1 FROM decisions WHERE id=?",(sig["id"],)).fetchone():continue
+                spot=spot_for(sig)
+                with db: enter(db,sig,time.time(),entry_cap=PAPER_ENTRY_CAP,similarity=gate_for,spot_candles=spot)
             deliver(db)
             if pattern_db is not None:
                 try:
                     with pattern_db: manage(pattern_db,time.time())
                     for sig in candidates:
-                        if qualify_signal(sig) is not None:
-                            with pattern_db: enter(pattern_db,{**sig,"pattern_shadow":True},time.time(),leg_cap=10000,entry_cap=PATTERN_OBSERVE_CAP,make_notice=False)
+                        if qualify_signal(sig) is not None and not pattern_db.execute("SELECT 1 FROM decisions WHERE id=?",(sig["id"],)).fetchone():
+                            spot=spot_for(sig)
+                            with pattern_db: enter(pattern_db,{**sig,"pattern_shadow":True},time.time(),leg_cap=10000,entry_cap=PATTERN_OBSERVE_CAP,make_notice=False,spot_candles=spot)
                     with pattern_db:pattern_db.execute("DELETE FROM notices WHERE attempted IS NULL")
                 except Exception:
                     pattern_db.rollback()
@@ -624,4 +723,5 @@ def main():
         time.sleep(3)
 
 if __name__=="__main__": main()
+
 
