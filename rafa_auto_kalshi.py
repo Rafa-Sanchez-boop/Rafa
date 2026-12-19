@@ -27,7 +27,7 @@ MAX_SPREAD = 6
 MIN_ENTRY_SECONDS = 30
 SIGNAL_MAX_AGE = 60  # original prediction age, never reset at ingestion
 SIGNAL_LOOKBACK = 75  # log recently expired signals; never trade past SIGNAL_MAX_AGE
-VERSION = "paper-v1.4-similar"
+VERSION = "paper-v1.5-sss"
 PAPER_ENTRY_CAP = 4
 PATTERN_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi_patterns.sqlite3")
 PATTERN_TZ = ZoneInfo("America/Chicago")
@@ -322,6 +322,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
         q=top(m,side)
         if not q: return
         bid,ask,_,size=q
+        if s.get("sss_pattern") and (not 30<=ask<=65 or close-now<90): return reject("S1/S2/S3: precio fuera de 30–65¢ o quedan menos de 90 segundos")
         if ask>MAX_ASK: return reject(f"Precio tardío: {ticker} {direction} ask {ask}¢ > máximo {MAX_ASK}¢")
         if ask-bid>MAX_SPREAD: return reject(f"Spread amplio: {ticker} {direction} spread {ask-bid}¢ > máximo {MAX_SPREAD}¢ (bid {bid}¢ / ask {ask}¢)")
         if size<=0: return reject(f"Liquidez insuficiente: {ticker} {direction} sin profundidad al ask")
@@ -363,7 +364,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
         db.execute("INSERT OR IGNORE INTO paper_similarity_context(group_id,fingerprint,reason) VALUES(?,?,?)",(s["id"],json.dumps(fingerprint),match_note))
     note=f"Ejecución virtual por {money(cost)} / presupuesto efectivo {money(total_budget)} al ask mostrado"
     if total_budget<leg_cap: note+=" (tamaño ajustado al riesgo restante)"
-    decide(db,s,now,"COMPRADA",note+(" · "+match_note if match_note else ""))
+    decide(db,s,now,"COMPRADA",note+(" · Patrón "+s["sss_pattern"] if s.get("sss_pattern") else "")+(" · "+match_note if match_note else ""))
     if make_notice: notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
         "\n".join(f"{t.split('-')[0]} {'UP' if side=='yes' else 'DOWN'} · {q} contratos a {money(p)}" for t,side,q,p,f,c in plans)+f"\nCoste estimado: {money(cost)} (comisiones incluidas)\nNo es una orden real.")
 
@@ -641,18 +642,157 @@ def supervisor_run():
                     except sqlite3.Error:pass
         time.sleep(3)
 
+# The three prior shadow patterns now provide the only main paper entries.
+# Use the same quote samples as the dashboard, never an old alert or a shadow fill.
+SSS_CACHE = {}
+
+def sss_spot(asset, now):
+    cached = SSS_CACHE.get(asset)
+    if cached and 0 <= now-cached[0] <= 5 and int(now//60)==int(cached[0]//60):
+        return cached[1]
+    out = []
+    try:
+        pair = "XBTUSD" if asset == "BTC" else "ETHUSD"
+        r = SESSION.get("https://api.kraken.com/0/public/OHLC", params={"pair":pair,"interval":1}, timeout=(1.5,2))
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("error"):
+            rows = next((v for k,v in data.get("result",{}).items() if k!="last" and isinstance(v,list)),[])
+            out = [tuple(map(float,(b[0],b[1],b[2],b[3],b[4],b[6]))) for b in rows[-25:] if isinstance(b,list) and len(b)>=7]
+    except (requests.RequestException,ValueError,TypeError,AttributeError):
+        pass
+    SSS_CACHE[asset] = (now,out)
+    return out
+
+def sss_valid(b):
+    return len(b)==6 and all(map(math.isfinite,b)) and b[3]>0 and b[2]>=max(b[1],b[4]) and b[3]<=min(b[1],b[4]) and b[5]>=0
+
+def sss_median(vals):
+    return sorted(vals)[len(vals)//2]
+
+def sss_consecutive(times):
+    return all(b-a==60 for a,b in zip(times,times[1:]))
+
+def sss_patterns(bars):
+    if len(bars)<13:
+        return []
+    bars=bars[-13:]
+    if not all(map(sss_valid,bars)) or not sss_consecutive([b[0] for b in bars]):
+        return []
+    last, recent=bars[-1],bars[:-1]
+    _,o,high,low,c,v=last
+    typ=sss_median([b[2]-b[3] for b in recent])
+    vol=sss_median([b[5] for b in recent])
+    if typ<=0 or vol<=0 or not 0<high-low<=2.6*typ or v<.85*vol:
+        return []
+    a,p=recent[-2:]
+    pre=recent[:-3]
+    trend=sum(b[4] for b in pre)/len(pre)
+    middle=(high+low)/2
+    base=min(b[3] for b in recent[-6:-2])
+    near=lambda d: 0<=d<=2.5*typ
+    matches=[]
+    if c>o and c>p[2] and c>middle and min(p[3],a[3])<=trend and p[3]>=min(b[3] for b in recent[:-2]) and near(c-min(a[3],p[3])):
+        matches.append(("S1","UP"))
+    if a[2]>=max(b[2] for b in recent[-6:-2]) and p[2]<a[2] and c<min(p[3],a[3]) and c<o and c<middle and near(max(a[2],p[2])-c):
+        matches.append(("S2","DOWN"))
+    if c>o and c>max(p[2],a[2]) and c>middle and p[4]<p[1] and a[4]>trend+.5*typ and a[2]>=max(b[2] for b in recent[-5:-2]) and p[3]>=base and near(c-p[3]):
+        matches.append(("S3","UP"))
+    return matches
+
+def sss_candidates(ticker, points, spot, m, now):
+    if not m or m.get("ticker")!=ticker or m.get("status") not in ("active","open"):
+        return [],"Contrato no disponible"
+    opened,close=timestamp(m.get("open_time")),timestamp(m.get("close_time"))
+    try:
+        strike=float(m.get("floor_strike"))
+    except (ValueError,TypeError):
+        strike=0
+    if opened is None or close is None or opened>now or close-now<90 or abs(close-opened-900)>60 or not math.isfinite(strike) or strike<=0:
+        return [],"Contrato, nivel de referencia o tiempo no verificable"
+    clean=sorted((t,p) for t,p in points if math.isfinite(t) and math.isfinite(p) and 0<=p<=100 and t<=now+2)
+    if not clean or now-clean[-1][0]>25:
+        return [],"Cotización desactualizada"
+    buckets={}
+    for t,p in clean:
+        minute=int(t//60)*60
+        if opened<=minute and minute+60<=now:
+            buckets.setdefault(minute,[]).append(p)
+    times=list(buckets)[-3:]
+    if len(times)!=3 or not sss_consecutive(times) or any(len(buckets[t])<2 for t in times) or now-times[-1]-60>65:
+        return [],"Esperando 3 velas cerradas del contrato"
+    bars=sorted((b for b in spot if len(b)==6 and math.isfinite(b[0]) and b[0]+60<=now),key=lambda b:b[0])[-13:]
+    if len(bars)!=13 or not all(map(sss_valid,bars)) or not sss_consecutive([b[0] for b in bars]) or now-bars[-1][0]-60>65:
+        return [],"Velas recientes de Kraken incompletas"
+    b=bars[-1]
+    active=next((x for x in spot if sss_valid(x) and x[0]==b[0]+60 and 0<=now-x[0]<60),None)
+    if active is None:
+        return [],"Esperando vela actual de Kraken"
+    variants=sss_patterns(bars)
+    if not variants:
+        return [],"Sin patrón confirmado S1/S2/S3"
+    typ=sss_median([x[2]-x[3] for x in bars[:-1]])
+    first,last=buckets[times[0]],buckets[times[-1]]
+    signals=[]
+    for pattern,direction in variants:
+        sign=1 if direction=="UP" else -1
+        quote=top(m,SIDES[direction])
+        if not quote:
+            continue
+        bid,ask,_,_=quote
+        if sign*(last[-1]-first[-1])<3 or sign*(last[-1]-last[0])<=0 or sign*(clean[-1][1]-last[-1])< -3 or sign*(active[4]-strike)<=0 or sign*(active[4]-b[4])< -.5*typ or not 30<=ask<=65 or not 0<=ask-bid<=8:
+            continue
+        signals.append(dict(id="sss:"+ticker+":"+pattern,kind="INDIVIDUAL",issued=min(clean[-1][0],now),legs=[(ticker,direction)],version=VERSION,close=close,sss_pattern=pattern))
+    return signals, ("Coincidencia "+"/".join(x["sss_pattern"] for x in signals) if signals else "Patrón detectado sin confirmación de precio o cotización")
+
+def sss_input(src, series, now):
+    latest=src.execute("SELECT ticker,observed_at FROM kalshi_only_samples WHERE ticker LIKE ? AND observed_at BETWEEN ? AND ? ORDER BY observed_at DESC LIMIT 1",(series+"-%",now-25,now+2)).fetchone()
+    if not latest:
+        return None,[]
+    ticker=latest["ticker"]
+    if not ticker.startswith(series+"-"):
+        return None,[]
+    rows=src.execute("SELECT observed_at,yes_mid FROM kalshi_only_samples WHERE ticker=? AND observed_at BETWEEN ? AND ? ORDER BY observed_at DESC LIMIT 500",(ticker,now-1000,now+2)).fetchall()
+    points=[]
+    for row in rows:
+        try:
+            p=round(float(row["yes_mid"])*100,3)
+            if 0<=p<=100:
+                points.append((float(row["observed_at"]),p))
+        except (TypeError,ValueError):
+            continue
+    return ticker,points
+
+def sss_main_scan(db, src, now):
+    for asset,series in zip(("BTC","ETH"),SERIES):
+        ticker,points=sss_input(src,series,now)
+        if not ticker:
+            yield asset,"Esperando datos recientes del contrato"
+            continue
+        if db.execute("SELECT 1 FROM positions p JOIN groups g ON p.group_id=g.id WHERE p.ticker=? AND g.kind='INDIVIDUAL'",(ticker,)).fetchone():
+            yield asset,"Contrato ya operado"
+            continue
+        spot=sss_spot(asset,time.time())
+        m=market(ticker)
+        asof=time.time()
+        candidates,reason=sss_candidates(ticker,points,spot,m,asof)
+        for sig in candidates:
+            if time.time()-asof>3:
+                break
+            with db:
+                enter(db,sig,time.time(),get_market=lambda t:m if t==ticker else None,entry_cap=PAPER_ENTRY_CAP)
+            if db.execute("SELECT 1 FROM groups WHERE id=?",(sig["id"],)).fetchone():
+                LOG.info("PAPER SSS COMPRA SIMULADA %s %s %s",asset,sig["sss_pattern"],ticker)
+                break
+        yield asset,reason
+
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
-    db=init();start=float(db.execute("SELECT v FROM meta WHERE k='start'").fetchone()[0])
-    with db: notice(db,"startup-paper-v1","🤖 RAFA AUTO KALSHI PRO · SIMULACIÓN ACTIVADA\nSaldo inicial virtual: $5,000.\nSeguimiento de señales originales BTC/ETH.\nCompra, venta y liquidación simuladas. Ninguna orden real.")
-    LOG.info("RAFA AUTO KALSHI PAPER active · %s · initial virtual USD 5000 · no real orders · max signal age %ss · adaptive risk sizing · buy max %s · daily risk %s · stop %s cents for new positions",VERSION,SIGNAL_MAX_AGE,money(LEG_BUDGET),money(DAILY_RISK),MAIN_STOP_CENTS)
-    LOG.info("RAFA AUTO KALSHI combo entries and notices: %s", "enabled" if COMBO_ENABLED else "paused")
+    db=init()
+    LOG.info("RAFA AUTO KALSHI PAPER active · %s · solo S1/S2/S3 · máximo %s/día Central · sin órdenes reales",VERSION,PAPER_ENTRY_CAP)
     last_report=0
-    pattern_db=None
-    trained_day=None
-    approved={}
-    LOG.info("PAPER patrones repetitivos · máximo %s por día Central · investigación separada y sin órdenes",PAPER_ENTRY_CAP)
-    LOG.info("PAPER filtro de similitud activo · activo/dirección, forma de vela, precio y tiempo similares · historial propio")
+    last_old_review=0
+    old_db=None
     if SUPERVISOR_ENABLED:
         import threading
         threading.Thread(target=supervisor_run,name="rafa-experimental-supervisor",daemon=True).start()
@@ -661,65 +801,29 @@ def main():
         try:
             with db: manage(db,now)
             try:
-                with closing(source_open()) as src: candidates=signals(src,max(start,now-SIGNAL_LOOKBACK))
+                with closing(source_open()) as src:
+                    diagnostic=dict(sss_main_scan(db,src,now))
             except sqlite3.Error:
-                candidates=[]
-                LOG.warning("Paper waiting for Rafa predictions database")
-            try:
-                if pattern_db is None: pattern_db=init(PATTERN_DB)
-                cycle=entry_day(now)[0]
-                if cycle!=trained_day:
-                    historical=qualification(db,now)
-                    shadow=qualification(pattern_db,now)
-                    # No pooling of trials: independent sets, favor the base ledger if it qualifies.
-                    approved=fixed_winner(db,historical,shadow,now)
-                    trained_day=cycle
-                    LOG.info("PAPER patrones repetitivos aprobados=%s · origen=%s históricos, %s sombra",
-                             sorted(approved),len(historical),len(shadow))
-            except (sqlite3.Error,OSError,ValueError):
-                approved={}
-                trained_day=None
-                LOG.exception("PAPER patrones: no se pudo validar; nuevas individuales bloqueadas")
-            def qualify_signal(sig):
-                if len(sig["legs"])!=1:return None
-                ticker,direction=sig["legs"][0]
-                return pattern_key(sig["kind"],sig["id"],ticker,SIDES.get(direction))
-
-            qualified=[]
-            for sig in candidates:
-                key=qualify_signal(sig)
-                if key is not None and key in approved:
-                    qualified.append((sig,approved[key]))
-                else:
-                    with db: decide(db,sig,now,"OMITIDA","Patrón sin ganancia neta repetida y validada; sigue en sombra")
-            def gate_for(*args):
-                if pattern_db is None:return False,"Similitud: memoria en sombra no disponible"
-                return sim_gate(db,pattern_db,*args)
-            def spot_for(sig):
-                stamp=time.time()
-                if not 0<=stamp-sig["issued"]<=SIGNAL_MAX_AGE:return []
-                key=qualify_signal(sig)
-                return similar_candles(key[0],stamp) if key is not None else []
-            for sig,_ in sorted(qualified,key=lambda pair:(-pair[1][0],-pair[1][1],pair[0]["issued"],pair[0]["id"])):
-                if db.execute("SELECT 1 FROM decisions WHERE id=?",(sig["id"],)).fetchone():continue
-                spot=spot_for(sig)
-                with db: enter(db,sig,time.time(),entry_cap=PAPER_ENTRY_CAP,similarity=gate_for,spot_candles=spot)
-            deliver(db)
-            if pattern_db is not None:
+                diagnostic={"source":"Esperando el registro de cotizaciones de Rafa"}
+                LOG.warning("PAPER SSS esperando cotizaciones")
+            # Preserve any old independent shadow positions through their exit;
+            # never add to the superseded training ledger.
+            if now-last_old_review>=30 and Path(PATTERN_DB).exists():
                 try:
-                    with pattern_db: manage(pattern_db,time.time())
-                    for sig in candidates:
-                        if qualify_signal(sig) is not None and not pattern_db.execute("SELECT 1 FROM decisions WHERE id=?",(sig["id"],)).fetchone():
-                            spot=spot_for(sig)
-                            with pattern_db: enter(pattern_db,{**sig,"pattern_shadow":True},time.time(),leg_cap=10000,entry_cap=PATTERN_OBSERVE_CAP,make_notice=False,spot_candles=spot)
-                    with pattern_db:pattern_db.execute("DELETE FROM notices WHERE attempted IS NULL")
-                except Exception:
-                    pattern_db.rollback()
-                    LOG.exception("PAPER patrones: sombra independiente interrumpida")
-            if now-last_report>=300:
+                    if old_db is None:
+                        old_db=init(PATTERN_DB)
+                    with old_db:
+                        manage(old_db,now)
+                except (sqlite3.Error,OSError):
+                    LOG.warning("PAPER SSS historial anterior pendiente de revisión")
+                last_old_review=now
+            deliver(db,combo_enabled=False)
+            if now-last_report>=60:
+                LOG.info("PAPER SSS diagnóstico %s",diagnostic)
                 LOG.info("PAPER summary combo=%s individual=%s",stats(db,"COMBO")[:3],stats(db,"INDIVIDUAL")[:3])
                 last_report=now
-        except Exception: LOG.exception("Paper loop failed; Rafa core remains independent")
+        except Exception:
+            LOG.exception("Paper loop failed; Rafa core remains independent")
         time.sleep(3)
 
 if __name__=="__main__": main()
