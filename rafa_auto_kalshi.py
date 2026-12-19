@@ -2,7 +2,8 @@
 from __future__ import annotations
 import logging, os, sqlite3, time, json
 from decimal import Decimal, ROUND_UP
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from contextlib import closing
 from urllib.parse import quote as urlquote
@@ -26,7 +27,13 @@ MAX_SPREAD = 6
 MIN_ENTRY_SECONDS = 30
 SIGNAL_MAX_AGE = 60  # original prediction age, never reset at ingestion
 SIGNAL_LOOKBACK = 75  # log recently expired signals; never trade past SIGNAL_MAX_AGE
-VERSION = "paper-v1.2"
+VERSION = "paper-v1.3-qualified"
+PAPER_ENTRY_CAP = 4
+PATTERN_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi_patterns.sqlite3")
+PATTERN_TZ = ZoneInfo("America/Chicago")
+PATTERN_LOOKBACK_DAYS = 28
+PATTERN_OBSERVE_CAP = 24
+
 COMBO_ENABLED = os.getenv("RAFA_AUTO_KALSHI_COMBO_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 SERIES = (os.getenv("KALSHI_SERIES", "KXBTC15M"), os.getenv("KALSHI_ETH_SERIES", "KXETH15M"))
 PHASES = ("LEARNED", "EARLY_ENTRY", "FALSE_IMPULSE", "OPEN_IMPULSE", "MID_5M", "EARLY_5M", "LAST_5M")
@@ -36,6 +43,61 @@ SESSION.headers["User-Agent"] = "RafaAutoKalshiPaper/1.0"
 
 def money(c): return f"${c/100:,.2f}"
 def day(t): return datetime.fromtimestamp(t, timezone.utc).date().isoformat()
+def entry_day(t):
+    point=datetime.fromtimestamp(t,PATTERN_TZ)
+    start=point.replace(hour=0,minute=0,second=0,microsecond=0)
+    return start.timestamp(),(start+timedelta(days=1)).timestamp()
+
+def pattern_key(kind, gid, ticker, side):
+    if kind!="INDIVIDUAL" or side not in ("yes","no"): return None
+    asset=next((label for label,series in zip(("BTC","ETH"),SERIES) if ticker.startswith(series+"-")),None)
+    if gid.startswith("confirmed:"): phase="CONFIRMED_REVERSAL"
+    elif gid.startswith("single:"):
+        phase=gid.rsplit(":",1)[-1]
+        if phase not in PHASES: return None
+    else: return None
+    return (asset,side,phase) if asset else None
+
+def qualification(db, now):
+    # Only completed Central days; older observations and newer validation are disjoint.
+    cutoff=entry_day(now)[0]
+    entries=db.execute("""SELECT g.kind,g.id,g.opened,g.principal,g.net,p.qty,p.ticker,p.side FROM groups g
+        JOIN positions p ON p.group_id=g.id WHERE g.kind='INDIVIDUAL' AND g.closed<?
+        AND g.opened>=? AND g.principal>0 AND g.net IS NOT NULL AND p.qty>0 AND p.stop_cents=? ORDER BY g.opened""",
+        (cutoff,cutoff-PATTERN_LOOKBACK_DAYS*86400,MAIN_STOP_CENTS)).fetchall()
+    by={}
+    for kind,gid,opened,principal,net,qty,ticker,side in entries:
+        key=pattern_key(kind,gid,ticker,side)
+        if key is not None:
+            by.setdefault(key,{}).setdefault(datetime.fromtimestamp(opened,PATTERN_TZ).date().isoformat(),[]).append((net,net-qty,principal))
+    approved={}
+    for key,dates in by.items():
+        names=sorted(dates)
+        if len(names)<5: continue
+        split=min(len(names)-2,max(3,int(len(names)*.60)))
+        early=[x for d in names[:split] for x in dates[d]]
+        later=[x for d in names[split:] for x in dates[d]]
+        if len(early)<8 or len(later)<5: continue
+        a=sum(x[1] for x in early);b=sum(x[1] for x in later)
+        positives=sum(sum(x[1] for x in dates[d])>0 for d in names[split:])
+        if a<=0 or b<=0 or positives<2 or positives*2<=len(names[split:]): continue
+        approved[key]=(b/sum(x[2] for x in later), len(later), len(names), sum(x[0] for x in early+later))
+    return approved
+
+def fixed_winner(db, historical, shadow, now):
+    row=db.execute("SELECT v FROM meta WHERE k='fixed_winning_pattern_v1'").fetchone()
+    if row:
+        values=json.loads(row[0]); key=tuple(values["key"]); evidence=tuple(values["evidence"])
+        if len(key)!=3 or len(evidence)!=4 or key[0] not in ("BTC","ETH") or key[1] not in ("yes","no") or key[2] not in (*PHASES,"CONFIRMED_REVERSAL"): raise ValueError("Invalid saved paper pattern")
+        return {key:evidence}
+    candidates={**shadow,**historical}
+    if not candidates:return {}
+    key=max(candidates,key=lambda k:(candidates[k][0],candidates[k][1],k))
+    with db:
+        db.execute("INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)",("fixed_winning_pattern_v1",json.dumps({"key":key,"evidence":candidates[key],"at":now})))
+    LOG.info("PAPER patrón fijo %s · evidencia %s",key,candidates[key])
+    return fixed_winner(db,{}, {},now)
+
 def timestamp(s):
     try: return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
     except (ValueError, AttributeError, TypeError): return None
@@ -117,7 +179,7 @@ def signals(src, cutoff, *, combo_enabled=COMBO_ENABLED):
 def decide(db,s,now,decision,reason):
     db.execute("INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,?,?)",
         (s["id"],s["kind"],s["issued"],now,s["version"],decision,reason,json.dumps(s["legs"])))
-    LOG.info("%s %s %s %s","SUPERVISOR PAPER" if s["version"]=="technical-shadow-v1" else "PAPER",s["kind"],decision,reason)
+    LOG.info("%s %s %s %s","PATTERN SHADOW" if s.get("pattern_shadow") else "SUPERVISOR PAPER" if s["version"]=="technical-shadow-v1" else "PAPER",s["kind"],decision,reason)
 def stats(db,kind=None):
     where=" WHERE closed IS NOT NULL"+(" AND kind=?" if kind else "")
     args=(kind,) if kind else ()
@@ -157,9 +219,14 @@ def affordable_quantity(size,ask,budget):
     return lo
 
 
-def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOSURE,daily_risk=None,stop_cents=MAIN_STOP_CENTS):
+def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOSURE,daily_risk=None,stop_cents=MAIN_STOP_CENTS,entry_cap=None,make_notice=True):
     if db.execute("SELECT 1 FROM decisions WHERE id=?",(s["id"],)).fetchone(): return
     def reject(why): decide(db,s,now,"OMITIDA",why)
+    def limit_reached():
+        if entry_cap is None: return False
+        start,end=entry_day(now)
+        return db.execute("SELECT COUNT(*) FROM groups WHERE opened>=? AND opened<?",(start,end)).fetchone()[0]>=entry_cap
+    if limit_reached(): return reject(f"Tope de {entry_cap} entradas simuladas hoy · hora Central")
     age=now-s["issued"]
     if age<0: return reject("Marca temporal futura; no se ejecuta")
     if age>SIGNAL_MAX_AGE: return reject(f"Señal vencida: {age:.1f}s > {SIGNAL_MAX_AGE}s")
@@ -190,6 +257,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
     if now+elapsed-s["issued"]>SIGNAL_MAX_AGE: return reject(f"Señal vencida durante verificación: {now+elapsed-s['issued']:.1f}s > {SIGNAL_MAX_AGE}s")
     if any(c-now-elapsed<MIN_ENTRY_SECONDS for *_,c in quotes): return reject("Cierre demasiado próximo durante verificación")
     now+=elapsed
+    if limit_reached(): return reject(f"Tope de {entry_cap} entradas simuladas hoy · hora Central")
     # Size at the END of verification against the actual available risk. In
     # a combo both legs must fit within equal shares; never buy only one.
     current_risk=risk_components(db,now,max_exposure=max_exposure,daily_risk=daily_risk)
@@ -209,7 +277,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
     note=f"Ejecución virtual por {money(cost)} / presupuesto efectivo {money(total_budget)} al ask mostrado"
     if total_budget<leg_cap: note+=" (tamaño ajustado al riesgo restante)"
     decide(db,s,now,"COMPRADA",note)
-    notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
+    if make_notice: notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
         "\n".join(f"{t.split('-')[0]} {'UP' if side=='yes' else 'DOWN'} · {q} contratos a {money(p)}" for t,side,q,p,f,c in plans)+f"\nCoste estimado: {money(cost)} (comisiones incluidas)\nNo es una orden real.")
 
 def close_position(db,p,price,now,reason,settlement=False):
@@ -493,6 +561,10 @@ def main():
     LOG.info("RAFA AUTO KALSHI PAPER active · %s · initial virtual USD 5000 · no real orders · max signal age %ss · adaptive risk sizing · buy max %s · daily risk %s · stop %s cents for new positions",VERSION,SIGNAL_MAX_AGE,money(LEG_BUDGET),money(DAILY_RISK),MAIN_STOP_CENTS)
     LOG.info("RAFA AUTO KALSHI combo entries and notices: %s", "enabled" if COMBO_ENABLED else "paused")
     last_report=0
+    pattern_db=None
+    trained_day=None
+    approved={}
+    LOG.info("PAPER patrones repetitivos · máximo %s por día Central · investigación separada y sin órdenes",PAPER_ENTRY_CAP)
     if SUPERVISOR_ENABLED:
         import threading
         threading.Thread(target=supervisor_run,name="rafa-experimental-supervisor",daemon=True).start()
@@ -505,9 +577,46 @@ def main():
             except sqlite3.Error:
                 candidates=[]
                 LOG.warning("Paper waiting for Rafa predictions database")
-            for s in candidates:
-                with db: enter(db,s,time.time())
+            try:
+                if pattern_db is None: pattern_db=init(PATTERN_DB)
+                cycle=entry_day(now)[0]
+                if cycle!=trained_day:
+                    historical=qualification(db,now)
+                    shadow=qualification(pattern_db,now)
+                    # No pooling of trials: independent sets, favor the base ledger if it qualifies.
+                    approved=fixed_winner(db,historical,shadow,now)
+                    trained_day=cycle
+                    LOG.info("PAPER patrones repetitivos aprobados=%s · origen=%s históricos, %s sombra",
+                             sorted(approved),len(historical),len(shadow))
+            except (sqlite3.Error,OSError,ValueError):
+                approved={}
+                trained_day=None
+                LOG.exception("PAPER patrones: no se pudo validar; nuevas individuales bloqueadas")
+            def qualify_signal(sig):
+                if len(sig["legs"])!=1:return None
+                ticker,direction=sig["legs"][0]
+                return pattern_key(sig["kind"],sig["id"],ticker,SIDES.get(direction))
+
+            qualified=[]
+            for sig in candidates:
+                key=qualify_signal(sig)
+                if key is not None and key in approved:
+                    qualified.append((sig,approved[key]))
+                else:
+                    with db: decide(db,sig,now,"OMITIDA","Patrón sin ganancia neta repetida y validada; sigue en sombra")
+            for sig,_ in sorted(qualified,key=lambda pair:(-pair[1][0],-pair[1][1],pair[0]["issued"],pair[0]["id"])):
+                with db: enter(db,sig,time.time(),entry_cap=PAPER_ENTRY_CAP)
             deliver(db)
+            if pattern_db is not None:
+                try:
+                    with pattern_db: manage(pattern_db,time.time())
+                    for sig in candidates:
+                        if qualify_signal(sig) is not None:
+                            with pattern_db: enter(pattern_db,{**sig,"pattern_shadow":True},time.time(),leg_cap=10000,entry_cap=PATTERN_OBSERVE_CAP,make_notice=False)
+                    with pattern_db:pattern_db.execute("DELETE FROM notices WHERE attempted IS NULL")
+                except Exception:
+                    pattern_db.rollback()
+                    LOG.exception("PAPER patrones: sombra independiente interrumpida")
             if now-last_report>=300:
                 LOG.info("PAPER summary combo=%s individual=%s",stats(db,"COMBO")[:3],stats(db,"INDIVIDUAL")[:3])
                 last_report=now
@@ -515,3 +624,4 @@ def main():
         time.sleep(3)
 
 if __name__=="__main__": main()
+
