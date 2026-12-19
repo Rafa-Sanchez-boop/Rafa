@@ -49,7 +49,8 @@ class Tests(unittest.TestCase):
         source.executescript("create table kalshi_combo_forecasts(combo_key,issued_at,btc_ticker,eth_ticker,btc_direction,eth_direction,combo_version,close_at,alert_sent);create table kalshi_only_alerts(ticker,phase,sent_at,direction,bot_version);")
         for key,flag in [('a',1),('b',0)]:source.execute("insert into kalshi_combo_forecasts values(?,?,?,?,?,?,?,?,?)",(key,NOW,BTC,ETH,'UP','DOWN','v6',NOW+120,flag))
         for phase in ['COMBO_5M','MID_5M']:source.execute("insert into kalshi_only_alerts values(?,?,?,?,?)",(BTC,phase,NOW,'UP','v1'))
-        signals=a.signals(source,NOW-1)
+        self.assertEqual([x['kind'] for x in a.signals(source,NOW-1)],['INDIVIDUAL'])
+        signals=a.signals(source,NOW-1,combo_enabled=True)
         self.assertEqual([x['kind'] for x in signals],['COMBO','INDIVIDUAL'])
     def test_fee_and_risk(self):
         self.assertEqual(a.fee(100,50),175)
@@ -153,4 +154,3 @@ class Tests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):r.execute('insert into x values(1)')
             r.close()
 if __name__=='__main__':unittest.main()
-

@@ -27,6 +27,7 @@ MIN_ENTRY_SECONDS = 30
 SIGNAL_MAX_AGE = 60  # original prediction age, never reset at ingestion
 SIGNAL_LOOKBACK = 75  # log recently expired signals; never trade past SIGNAL_MAX_AGE
 VERSION = "paper-v1.2"
+COMBO_ENABLED = os.getenv("RAFA_AUTO_KALSHI_COMBO_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 SERIES = (os.getenv("KALSHI_SERIES", "KXBTC15M"), os.getenv("KALSHI_ETH_SERIES", "KXETH15M"))
 PHASES = ("LEARNED", "EARLY_ENTRY", "FALSE_IMPULSE", "OPEN_IMPULSE", "MID_5M", "EARLY_5M", "LAST_5M")
 SIDES = {"UP": "yes", "DOWN": "no"}
@@ -97,11 +98,12 @@ def init(path=DEST, now=None):
     db.commit()
     return db
 
-def signals(src, cutoff):
+def signals(src, cutoff, *, combo_enabled=COMBO_ENABLED):
     result=[]
-    for r in src.execute("""SELECT combo_key,issued_at,btc_ticker,eth_ticker,btc_direction,eth_direction,combo_version,close_at
-      FROM kalshi_combo_forecasts WHERE alert_sent=1 AND issued_at>=? ORDER BY issued_at""",(cutoff,)):
-        result.append(dict(id="combo:"+r[0],kind="COMBO",issued=r[1],legs=[(r[2],r[4]),(r[3],r[5])],version=r[6],close=r[7]))
+    if combo_enabled:
+        for r in src.execute("""SELECT combo_key,issued_at,btc_ticker,eth_ticker,btc_direction,eth_direction,combo_version,close_at
+          FROM kalshi_combo_forecasts WHERE alert_sent=1 AND issued_at>=? ORDER BY issued_at""",(cutoff,)):
+            result.append(dict(id="combo:"+r[0],kind="COMBO",issued=r[1],legs=[(r[2],r[4]),(r[3],r[5])],version=r[6],close=r[7]))
     marks=",".join("?" for _ in PHASES)
     for r in src.execute(f"""SELECT ticker,phase,sent_at,direction,bot_version FROM kalshi_only_alerts
       WHERE sent_at>=? AND phase IN ({marks}) AND direction IN ('UP','DOWN') ORDER BY sent_at""",(cutoff,*PHASES)):
@@ -252,7 +254,12 @@ def manage(db,now,get_market=market):
         if target or stop or p["close_at"]-now<=15:
             close_position(db,p,bid,now,"Objetivo" if target else "Stop" if stop else "Salida por tiempo")
 
-def deliver(db):
+def deliver(db, *, combo_enabled=COMBO_ENABLED):
+    if not combo_enabled:
+        # Retire queued combo-only alerts, including closures of older combo positions.
+        with db:
+            db.execute("""UPDATE notices SET attempted=? WHERE attempted IS NULL AND
+                (id LIKE 'entry:combo:%' OR id LIKE 'close:combo:%' OR id='milestone200:COMBO')""",(time.time(),))
     owner=(os.getenv("TELEGRAM_OWNER_ID","").strip() or os.getenv("TELEGRAM_CHAT_ID","").strip())
     token=os.getenv("TELEGRAM_BOT_TOKEN","")
     if not token or not owner.isdigit(): return
@@ -482,8 +489,9 @@ def supervisor_run():
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
     db=init();start=float(db.execute("SELECT v FROM meta WHERE k='start'").fetchone()[0])
-    with db: notice(db,"startup-paper-v1","🤖 RAFA AUTO KALSHI PRO · SIMULACIÓN ACTIVADA\nSaldo inicial virtual: $5,000.\nSeguimiento de señales originales BTC/ETH y combos últimos 3 min.\nCompra, venta y liquidación simuladas. Ninguna orden real.")
+    with db: notice(db,"startup-paper-v1","🤖 RAFA AUTO KALSHI PRO · SIMULACIÓN ACTIVADA\nSaldo inicial virtual: $5,000.\nSeguimiento de señales originales BTC/ETH.\nCompra, venta y liquidación simuladas. Ninguna orden real.")
     LOG.info("RAFA AUTO KALSHI PAPER active · %s · initial virtual USD 5000 · no real orders · max signal age %ss · adaptive risk sizing · buy max %s · daily risk %s · stop %s cents for new positions",VERSION,SIGNAL_MAX_AGE,money(LEG_BUDGET),money(DAILY_RISK),MAIN_STOP_CENTS)
+    LOG.info("RAFA AUTO KALSHI combo entries and notices: %s", "enabled" if COMBO_ENABLED else "paused")
     last_report=0
     if SUPERVISOR_ENABLED:
         import threading
@@ -507,5 +515,3 @@ def main():
         time.sleep(3)
 
 if __name__=="__main__": main()
-
-

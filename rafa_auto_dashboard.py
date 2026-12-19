@@ -16,7 +16,7 @@ def open_read(path):
     return c
 
 def collect(paper_path=PAPER,source_path=SOURCE,now=None):
-    from rafa_auto_kalshi import INITIAL, LEG_BUDGET, MAX_EXPOSURE, DAILY_RISK, MAX_ASK, MAIN_STOP_CENTS, stop_trigger
+    from rafa_auto_kalshi import INITIAL, LEG_BUDGET, MAX_EXPOSURE, DAILY_RISK, MAX_ASK, MAIN_STOP_CENTS, COMBO_ENABLED, stop_trigger
     now=time.time() if now is None else now
     with closing(open_read(paper_path)) as p:
         p.execute("BEGIN")
@@ -49,9 +49,10 @@ def collect(paper_path=PAPER,source_path=SOURCE,now=None):
                     if 0<=v<=100:points.append({"t":r["observed_at"],"p":round(v,3)})
                 except (TypeError,ValueError):continue
             markets[asset]={"ticker":latest["ticker"],"observed_at":latest["observed_at"],"points":points}
-        row=s.execute("SELECT issued_at,close_at,btc_direction,eth_direction,btc_ticker,eth_ticker FROM kalshi_combo_forecasts WHERE alert_sent=1 AND issued_at<=? AND close_at>? ORDER BY issued_at DESC LIMIT 1",(now,now)).fetchone()
-        if row:combo=dict(row)
-    return {"schema":1,"sent_at":now,"limits":{"leg":LEG_BUDGET,"exposure":MAX_EXPOSURE,"daily":DAILY_RISK,"max_ask":MAX_ASK,"stop_cents":MAIN_STOP_CENTS},"account":{"initial":INITIAL,"realized":realized,"available":INITIAL+realized-exposure,"exposure":exposure,"closed":closed,"wins":wins,"net":net},"groups":groups,"markets":markets,"combo":combo,"stats":stats,"last_decision":decision}
+        if COMBO_ENABLED:
+            row=s.execute("SELECT issued_at,close_at,btc_direction,eth_direction,btc_ticker,eth_ticker FROM kalshi_combo_forecasts WHERE alert_sent=1 AND issued_at<=? AND close_at>? ORDER BY issued_at DESC LIMIT 1",(now,now)).fetchone()
+            if row:combo=dict(row)
+    return {"schema":1,"sent_at":now,"limits":{"combo_enabled":COMBO_ENABLED,"leg":LEG_BUDGET,"exposure":MAX_EXPOSURE,"daily":DAILY_RISK,"max_ask":MAX_ASK,"stop_cents":MAIN_STOP_CENTS},"account":{"initial":INITIAL,"realized":realized,"available":INITIAL+realized-exposure,"exposure":exposure,"closed":closed,"wins":wins,"net":net},"groups":groups,"markets":markets,"combo":combo,"stats":stats,"last_decision":decision}
 
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
