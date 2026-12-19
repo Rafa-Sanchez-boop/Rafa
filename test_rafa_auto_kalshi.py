@@ -106,12 +106,12 @@ class Tests(unittest.TestCase):
                 self.assertGreater((qty+1)*price+a.fee(qty+1,price),budget)
 
     def test_primary_entry_cap_and_daily_guard(self):
-        self.assertEqual((a.LEG_BUDGET,a.MAX_EXPOSURE,a.DAILY_RISK),(80000,80000,500000))
+        self.assertEqual((a.LEG_BUDGET,a.MAX_EXPOSURE,a.DAILY_RISK),(10000,80000,500000))
         a.enter(self.db,s(kind='INDIVIDUAL',legs=[(BTC,'UP')]),NOW,lambda t:m(t,size=10000))
         p=self.db.execute("SELECT * FROM positions").fetchone()
         cost=p["qty"]*p["entry"]+p["entry_fee"]
-        self.assertGreater(cost,79900)
-        self.assertLessEqual(cost,80000)
+        self.assertGreater(cost,9900)
+        self.assertLessEqual(cost,10000)
         self.assertEqual(p["stop_cents"],20)
 
     def test_new_stop_and_legacy_position(self):
