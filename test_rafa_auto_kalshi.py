@@ -57,11 +57,11 @@ class Tests(unittest.TestCase):
         self.assertEqual(a.fee(1,50),2)
         self.assertEqual(a.risk_budget(self.db,NOW),a.MAX_EXPOSURE)
     def test_resize_after_loss_without_raising_daily_limit(self):
-        # Compare the $100 configured cap with $95.28 actual daily room.
-        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-90472))
+        # Cash remains above the daily allowance; profits do not refill it.
+        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?),('prior_gain',?,?)",(NOW-10,-(a.DAILY_RISK-9528),NOW-8,50000))
         self.assertEqual(a.risk_budget(self.db,NOW),9528)
         a.enter(self.db,s(kind='INDIVIDUAL',legs=[(BTC,'UP')]),NOW,lambda t:m(t,size=1000))
-        p=self.db.execute("SELECT qty,entry,entry_fee FROM positions WHERE id!='prior'").fetchone()
+        p=self.db.execute("SELECT qty,entry,entry_fee FROM positions WHERE closed IS NULL").fetchone()
         self.assertIsNotNone(p)
         self.assertLessEqual(p["qty"]*p["entry"]+p["entry_fee"],9528)
         self.assertGreater(p["qty"]*p["entry"]+p["entry_fee"],9400)
@@ -69,7 +69,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(a.stats(self.db)[4],p["qty"]*p["entry"]+p["entry_fee"])
 
     def test_combo_resized_both_legs_and_fee(self):
-        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?)",(NOW-10,-90472))
+        self.db.execute("INSERT INTO positions(id,closed,net) VALUES('prior',?,?),('prior_gain',?,?)",(NOW-10,-(a.DAILY_RISK-9528),NOW-8,50000))
         a.enter(self.db,s(),NOW,lambda t:m(t,size=1000))
         p=self.db.execute("SELECT qty,entry,entry_fee FROM positions WHERE closed IS NULL").fetchall()
         self.assertEqual(len(p),2)
@@ -106,12 +106,12 @@ class Tests(unittest.TestCase):
                 self.assertGreater((qty+1)*price+a.fee(qty+1,price),budget)
 
     def test_primary_entry_cap_and_daily_guard(self):
-        self.assertEqual((a.LEG_BUDGET,a.MAX_EXPOSURE,a.DAILY_RISK),(30000,30000,100000))
+        self.assertEqual((a.LEG_BUDGET,a.MAX_EXPOSURE,a.DAILY_RISK),(80000,80000,500000))
         a.enter(self.db,s(kind='INDIVIDUAL',legs=[(BTC,'UP')]),NOW,lambda t:m(t,size=10000))
         p=self.db.execute("SELECT * FROM positions").fetchone()
         cost=p["qty"]*p["entry"]+p["entry_fee"]
-        self.assertGreater(cost,29900)
-        self.assertLessEqual(cost,30000)
+        self.assertGreater(cost,79900)
+        self.assertLessEqual(cost,80000)
         self.assertEqual(p["stop_cents"],20)
 
     def test_new_stop_and_legacy_position(self):
