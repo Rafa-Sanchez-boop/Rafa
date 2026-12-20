@@ -28,7 +28,6 @@ MIN_ENTRY_SECONDS = 30
 SIGNAL_MAX_AGE = 60  # original prediction age, never reset at ingestion
 SIGNAL_LOOKBACK = 75  # log recently expired signals; never trade past SIGNAL_MAX_AGE
 VERSION = "paper-v1.5-sss"
-PAPER_ENTRY_CAP = 4
 PATTERN_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi_patterns.sqlite3")
 PATTERN_TZ = ZoneInfo("America/Chicago")
 PATTERN_LOOKBACK_DAYS = 28
@@ -780,7 +779,7 @@ def sss_main_scan(db, src, now):
             if time.time()-asof>3:
                 break
             with db:
-                enter(db,sig,time.time(),get_market=lambda t:m if t==ticker else None,entry_cap=PAPER_ENTRY_CAP)
+                enter(db,sig,time.time(),get_market=lambda t:m if t==ticker else None)
             if db.execute("SELECT 1 FROM groups WHERE id=?",(sig["id"],)).fetchone():
                 LOG.info("PAPER SSS COMPRA SIMULADA %s %s %s",asset,sig["sss_pattern"],ticker)
                 break
@@ -789,7 +788,7 @@ def sss_main_scan(db, src, now):
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
     db=init()
-    LOG.info("RAFA AUTO KALSHI PAPER active · %s · solo S1/S2/S3 · máximo %s/día Central · sin órdenes reales",VERSION,PAPER_ENTRY_CAP)
+    LOG.info("RAFA AUTO KALSHI PAPER active · %s · solo S1/S2/S3 · sin tope por número de entradas · sin órdenes reales",VERSION)
     last_report=0
     last_old_review=0
     old_db=None
