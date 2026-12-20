@@ -8,10 +8,10 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_CEILING
 import requests
 import btc_assistant
-from rafa_market_microstructure import MarketFeed
+from rafa_market_microstructure import MarketFeed, ladders
 
 market_feed = MarketFeed()
 
@@ -4184,6 +4184,101 @@ def record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, close_at, alert
          COMBO_RULE_VERSION))
 
 
+# Prospective comparison, isolated from Telegram alerts and all paper/live engines.
+COMBO_SHADOW_CAP = Decimal("1.50")
+COMBO_SHADOW_ROUNDING = Decimal("0.0001")
+_combo_quote_shadow_ready = False
+
+def combo_quote_shadow_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS rafa_combo_quote_shadow_v1 (
+        combo_key TEXT PRIMARY KEY, accepted_at REAL NOT NULL, close_at REAL NOT NULL,
+        next_minute REAL NOT NULL, btc TEXT NOT NULL, eth TEXT NOT NULL,
+        immediate TEXT NOT NULL, delayed TEXT, settled TEXT
+    )""")
+
+def combo_quote_shadow_snapshot(legs, clock, close_at):
+    if clock >= close_at:
+        return {"at": clock, "reason": "closed"}
+    quotes = []
+    for ticker, direction in legs:
+        if direction not in ("UP", "DOWN"):
+            return {"at": clock, "legs": quotes, "reason": "invalid_direction"}
+        entry = market_feed._book(ticker)
+        if entry is None or not 0 <= clock-entry[2] <= 5:
+            return {"at": clock, "legs": quotes, "reason": "missing_fresh_book", "ticker": ticker}
+        book, source, seen = entry
+        ladder = ladders(book, direction)
+        if not ladder:
+            return {"at": clock, "legs": quotes, "reason": "invalid_book", "ticker": ticker}
+        bids, asks = ladder
+        ask, size = asks[0]
+        quotes.append({"ticker": ticker, "direction": direction, "bid": str(bids[0][0]),
+                       "ask": str(ask), "size": str(size), "source": source, "seen": seen})
+    if any(Decimal(q["size"]) < 1 for q in quotes):
+        return {"at": clock, "legs": quotes, "reason": "less_than_one_contract"}
+    if abs(quotes[0]["seen"]-quotes[1]["seen"]) > 3:
+        return {"at": clock, "legs": quotes, "reason": "books_not_aligned"}
+    price = Decimal(0)
+    fee = Decimal(0)
+    for q in quotes:
+        p = Decimal(q["ask"])
+        model = (Decimal(".07")*p*(1-p)).quantize(Decimal(".000001"), rounding=ROUND_CEILING)
+        fee += (p+model).quantize(COMBO_SHADOW_ROUNDING, rounding=ROUND_CEILING)-p
+        price += p
+    return {"at": clock, "legs": quotes, "price": str(price), "fee": str(fee),
+            "cap_eligible": price <= COMBO_SHADOW_CAP}
+
+def combo_quote_shadow_register(db, key, btc_leg, eth_leg, accepted_at, close_at):
+    combo_quote_shadow_schema(db)
+    btc = [btc_leg["ticker"], btc_leg["direction"]]
+    eth = [eth_leg["ticker"], eth_leg["direction"]]
+    quote_pair = combo_quote_shadow_snapshot([btc, eth], accepted_at, close_at)
+    change = db.execute("""INSERT OR IGNORE INTO rafa_combo_quote_shadow_v1
+        (combo_key,accepted_at,close_at,next_minute,btc,eth,immediate)
+        VALUES(?,?,?,?,?,?,?)""",
+        (key, accepted_at, close_at, (math.floor(accepted_at/60)+1)*60,
+         json.dumps(btc), json.dumps(eth), json.dumps(quote_pair, separators=(",",":"))))
+    if change.rowcount == 1:
+        log.info("COMBO_COST_OBSERVED %s", json.dumps({"key": key, **quote_pair}, separators=(",",":")))
+
+def combo_quote_shadow_tick(db, clock):
+    global _combo_quote_shadow_ready
+    combo_quote_shadow_schema(db)
+    if not _combo_quote_shadow_ready:
+        log.info("COMBO_COST_SHADOW active v1 · cap $1.50 sum of both asks · no orders")
+        _combo_quote_shadow_ready = True
+    for key, close_at, due, btc, eth in db.execute("""SELECT combo_key,close_at,next_minute,btc,eth
+            FROM rafa_combo_quote_shadow_v1 WHERE delayed IS NULL AND next_minute<=?
+            ORDER BY next_minute LIMIT 30""", (clock,)).fetchall():
+        mark = ({"at":clock,"reason":"next_minute_window_missed"}
+                if clock>due+12 else
+                combo_quote_shadow_snapshot([json.loads(btc),json.loads(eth)], clock,close_at))
+        db.execute("UPDATE rafa_combo_quote_shadow_v1 SET delayed=? WHERE combo_key=? AND delayed IS NULL",
+                   (json.dumps(mark,separators=(",",":")),key))
+    pending = db.execute("""SELECT s.combo_key,s.accepted_at,s.btc,s.eth,s.immediate,s.delayed,
+            b.result,e.result FROM rafa_combo_quote_shadow_v1 s
+            JOIN kalshi_only_results b ON b.ticker=substr(s.combo_key,1,instr(s.combo_key,'|')-1)
+            JOIN kalshi_only_results e ON e.ticker=substr(s.combo_key,instr(s.combo_key,'|')+1)
+            WHERE s.settled IS NULL AND s.close_at<=? AND s.delayed IS NOT NULL
+            AND b.result IN ('yes','no') AND e.result IN ('yes','no') LIMIT 30""",(clock,)).fetchall()
+    for key, accepted, btc, eth, immediate, delayed, b, e in pending:
+        payout = Decimal(int((json.loads(btc)[1]=="UP") == (b=="yes")) +
+                         int((json.loads(eth)[1]=="UP") == (e=="yes")))
+        report = {"key":key,"accepted_at":accepted,"payout":int(payout),"btc_result":b,"eth_result":e}
+        for label, raw in (("immediate",immediate),("delayed",delayed)):
+            snapshot = json.loads(raw)
+            if "reason" in snapshot:
+                report[label] = {"reason":snapshot["reason"]}
+            else:
+                report[label] = {"price":snapshot["price"],"fee":snapshot["fee"],
+                    "net":str(payout-Decimal(snapshot["price"])-Decimal(snapshot["fee"])),
+                    "cap_eligible":snapshot["cap_eligible"]}
+        serialized = json.dumps(report,separators=(",",":"))
+        if db.execute("UPDATE rafa_combo_quote_shadow_v1 SET settled=? WHERE combo_key=? AND settled IS NULL",
+                      (serialized,key)).rowcount == 1:
+            log.info("COMBO_COST_SETTLED %s",serialized)
+
+
 def send_btc_eth_combo(db, btc_market, eth_market, now):
     btc_close, eth_close = ts(btc_market.get("close_time")), ts(eth_market.get("close_time"))
     if btc_close is None or eth_close is None or abs(btc_close-eth_close) > 2:
@@ -4303,7 +4398,12 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
                        f"ETH {subscriber_direction_label(eth_leg['direction'])}\n"
                        f"{subscriber_acceptance_line(db, combo=True)}")):
         return
+    accepted_at = time.time()
     record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
+    try:
+        combo_quote_shadow_register(db, combo_key, btc_leg, eth_leg, accepted_at, min(btc_close, eth_close))
+    except Exception:
+        log.exception("COMBO_COST_SHADOW observation failed; alert unchanged")
     if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
         model_score = float(btc_leg["combo_score"])
         prior_direction = (
@@ -4725,6 +4825,10 @@ def scan(predictions_enabled=True):
         if now - last_results_check >= 60:
             check_results(db, now)
             last_results_check = now
+        try:
+            combo_quote_shadow_tick(db, time.time())
+        except Exception:
+            log.exception("COMBO_COST_SHADOW update failed; alerts unchanged")
         maybe_train_adaptive_model(db, now)
         try:
             shadow_daily(db, now)
