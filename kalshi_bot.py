@@ -2727,8 +2727,21 @@ def mid_contract_analysis_signal(db, market, now):
             f"{subscriber_acceptance_line(db)}\n"
             "Niveles BTC/USD aproximados; confirma el precio actual antes de entrar."
         )
+    pattern_sig = None
+    if direction in ("UP", "DOWN"):
+        pattern_sig = _tg_mid_key(direction, market_score, path_score, short_score,
+            flow_score, history_score, candle_score, learned_score, close_at-now)
+        if _tg_mid_repeated_loss(db, ticker, pattern_sig, now):
+            return
     if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         return
+    if pattern_sig:
+        try:
+            _tg_mid_guard_init(db)
+            db.execute("INSERT OR IGNORE INTO rafa_mid_signal_patterns_v1 VALUES (?,?,?,?,?)",
+                       (ticker,pattern_sig,BOT_VERSION,now,direction))
+        except sqlite3.Error:
+            log.exception("RAFA_LOSS_GUARD BTC pattern recording failed")
     alerted_phases.add(alert_key)
     db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
         (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
@@ -4279,6 +4292,101 @@ def combo_quote_shadow_tick(db, clock):
             log.info("COMBO_COST_SETTLED %s",serialized)
 
 
+
+# Suppress only repeats confirmed by this Telegram bot's own settlements.
+# Keep these two alert families independent; leave notices and prior records intact.
+_loss_guard_seen = set()
+
+def _loss_guard_confirmed(rows):
+    by_id = {}
+    for key, issued, hit in rows:
+        if hit in (0, 1):
+            by_id[key] = (float(issued), int(hit))
+    cases = sorted(by_id.values())
+    if len(cases) < 6:
+        return False
+    days = {}
+    for issued, hit in cases:
+        day = datetime.fromtimestamp(issued, ZoneInfo("America/Chicago")).date()
+        days.setdefault(day, []).append(hit)
+    if len(days) < 3:
+        return False
+    latest = days[max(days)]
+    older = [hit for day, group in days.items() if day != max(days) for hit in group]
+    # Require repeated failures and no recovery in the latest independent day.
+    miss = len(cases) - sum(hit for _, hit in cases)
+    return (miss * 3 >= len(cases) * 2 and len(latest) >= 2
+            and sum(latest) == 0 and len(older) - sum(older) > sum(older))
+
+def _loss_guard_note(family, ticker, signature, rows):
+    key = (family, ticker, signature)
+    if key in _loss_guard_seen:
+        return
+    if len(_loss_guard_seen) >= 1024:
+        _loss_guard_seen.clear()
+    _loss_guard_seen.add(key)
+    log.info("RAFA_LOSS_GUARD suppressed %s %s signature=%s cases=%s",
+             family, ticker, signature, len(rows))
+
+def _tg_mid_key(direction, market, path, recent, flow, history, candle, learned, remaining):
+    # Tuple of the actual input votes of the MID_5M score; not a direction-only block.
+    def mark(v):
+        return -1 if v < -.15 else 1 if v > .15 else 0
+    return json.dumps([direction, int(remaining)//60,
+        *[mark(x) for x in (market, path, recent, flow, history, candle, learned)]],
+        separators=(",", ":"))
+
+def _tg_mid_guard_init(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS rafa_mid_signal_patterns_v1
+        (ticker TEXT PRIMARY KEY, sig TEXT NOT NULL, version TEXT NOT NULL,
+         issued REAL NOT NULL, direction TEXT NOT NULL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS rafa_mid_signal_patterns_v1_lookup
+        ON rafa_mid_signal_patterns_v1(version,sig,issued)""")
+
+def _tg_mid_repeated_loss(db, ticker, signature, now):
+    try:
+        _tg_mid_guard_init(db)
+        rows = db.execute("""SELECT a.ticker,a.issued,
+                CASE WHEN (lower(r.result)='yes' AND a.direction='UP')
+                       OR (lower(r.result)='no' AND a.direction='DOWN') THEN 1 ELSE 0 END
+            FROM rafa_mid_signal_patterns_v1 a JOIN kalshi_only_results r ON r.ticker=a.ticker
+            WHERE a.version=? AND a.sig=? AND a.ticker<>? AND a.issued>=? AND a.issued<?
+            AND r.observed_at<=? AND lower(r.result) IN ('yes','no')
+            ORDER BY a.issued""",
+            (BOT_VERSION,signature,ticker,now-21*86400,now,now)).fetchall()
+        if _loss_guard_confirmed(rows):
+            _loss_guard_note("BTC MID_5M",ticker,signature,rows)
+            return True
+    except (sqlite3.Error, TypeError, ValueError):
+        log.exception("RAFA_LOSS_GUARD BTC history unavailable; alerts unchanged")
+    return False
+
+def _tg_combo_repeated_loss(db, key, btc, eth, now):
+    try:
+        legs = (btc,eth)
+        if not all(isinstance(x.get("components"),dict) and
+                   all(x["components"].get(k) is not None for k in ("level","market","spot"))
+                   and x.get("weights_used") for x in legs):
+            return False
+        sig = [_combo_pattern_signature(x["asset"],x["direction"],x["components"]) for x in legs]
+        weights = [json.dumps(x["weights_used"],separators=(",", ":"),sort_keys=True) for x in legs]
+        rows = db.execute("""SELECT a.combo_key,a.issued_at,(a.is_correct=1 AND b.is_correct=1)
+            FROM kalshi_combo_leg_outcomes a
+            JOIN kalshi_combo_leg_outcomes b ON a.combo_key=b.combo_key AND b.asset='ETH'
+            JOIN kalshi_combo_forecasts f ON f.combo_key=a.combo_key
+            WHERE a.asset='BTC' AND a.combo_version=? AND b.combo_version=?
+            AND a.pattern_key=? AND b.pattern_key=? AND a.weights_json=? AND b.weights_json=?
+            AND f.alert_sent=1 AND a.combo_key<>? AND a.issued_at>=? AND a.issued_at<?
+            AND a.recorded_at<=? AND b.recorded_at<=? AND f.close_at<=?
+            ORDER BY a.issued_at""",
+            (COMBO_RULE_VERSION,COMBO_RULE_VERSION,*sig,*weights,key,now-21*86400,now,now,now,now)).fetchall()
+        if _loss_guard_confirmed(rows):
+            _loss_guard_note("COMBO",key," + ".join(sig),rows)
+            return True
+    except (sqlite3.Error, TypeError, ValueError, KeyError):
+        log.exception("RAFA_LOSS_GUARD combo history unavailable; alerts unchanged")
+    return False
+
 def send_btc_eth_combo(db, btc_market, eth_market, now):
     btc_close, eth_close = ts(btc_market.get("close_time")), ts(eth_market.get("close_time"))
     if btc_close is None or eth_close is None or abs(btc_close-eth_close) > 2:
@@ -4325,6 +4433,8 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
             "(%.1f%%), minimum=%d outcomes and %.1f%% accuracy",
             combo_key, pair_hits, pair_n, pair_accuracy*100,
             COMBO_MIN_SETTLED, COMBO_MIN_JOINT_ACCURACY*100)
+        return
+    if _tg_combo_repeated_loss(db, combo_key, btc_leg, eth_leg, now):
         return
     btc_move_label = "Subida" if btc_leg["direction"] == "UP" else "Bajada"
     eth_move_label = "Subida" if eth_leg["direction"] == "UP" else "Bajada"
@@ -4858,6 +4968,7 @@ def telegram_test_once():
 
 def main():
     log.info("Kalshi BTC15M adaptive alerts and BTC+ETH combos; no automatic trading")
+    log.info("RAFA_LOSS_GUARD active for BTC MID_5M and regular BTC+ETH combo")
     btc_assistant.register_commands()
     previous_mode = None
     while True:
