@@ -32,6 +32,8 @@ PATTERN_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi_patt
 PATTERN_TZ = ZoneInfo("America/Chicago")
 PATTERN_LOOKBACK_DAYS = 28
 PATTERN_OBSERVE_CAP = 24
+BTC_REPEAT_SHADOW_DB = os.path.join(os.path.dirname(SOURCE) or ".", "rafa_auto_kalshi_btc_repeat_shadow.sqlite3")
+BTC_REPEAT_STRESS_CENTS = 2
 
 COMBO_ENABLED = os.getenv("RAFA_AUTO_KALSHI_COMBO_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 SERIES = (os.getenv("KALSHI_SERIES", "KXBTC15M"), os.getenv("KALSHI_ETH_SERIES", "KXETH15M"))
@@ -762,7 +764,50 @@ def sss_input(src, series, now):
             continue
     return ticker,points
 
-def sss_main_scan(db, src, now):
+def btc_repeat_verdict(main, shadow, signal, now):
+    """Paper only: compare the exact BTC variant and side, without importing another bot."""
+    if signal.get("kind") != "INDIVIDUAL" or len(signal.get("legs") or []) != 1:
+        return False, "BTC: no se verifica un patrón individual"
+    ticker, direction = signal["legs"][0]
+    variant = signal.get("sss_pattern")
+    if (not ticker.startswith(SERIES[0]+"-") or variant not in ("S1","S2","S3")
+            or direction != ("DOWN" if variant=="S2" else "UP")
+            or signal["id"] != "sss:"+ticker+":"+variant or signal.get("version") != VERSION):
+        return False, "BTC: patrón o lado sin identificación exacta"
+    recent={}
+    # Historical main wins/losses take priority over any duplicate virtual comparison.
+    for ledger in (main,shadow):
+        if ledger is None: continue
+        records=ledger.execute("""SELECT p.ticker,p.closed,p.net,p.qty FROM positions p
+            JOIN groups g ON p.group_id=g.id
+            WHERE g.kind='INDIVIDUAL' AND g.version=? AND p.ticker LIKE ?
+              AND p.side=? AND p.closed>=? AND p.closed<? AND p.ticker<>?
+              AND p.net IS NOT NULL AND p.qty>0 AND g.id=('sss:'||p.ticker||':'||?)
+            ORDER BY p.closed DESC,p.ticker LIMIT 60""",
+            (VERSION,SERIES[0]+"-%",SIDES[direction],now-28*86400,now,ticker,variant)).fetchall()
+        for row in records:
+            recent.setdefault(row[0],(float(row[1]),int(row[2]),int(row[3])))
+    rows=sorted(recent.values())[-60:]
+    def label() -> str:
+        return f"BTC {variant} {direction} · {sum(r[1]>0 for r in rows)}/{len(rows)} ganadas"
+    if len(rows)<12:
+        return False,label()+" · faltan cierres comparables (12 mínimo)"
+    date=lambda r:datetime.fromtimestamp(r[0],PATTERN_TZ).date()
+    days=sorted(set(map(date,rows)))
+    winning_days={date(r) for r in rows if r[1]>0}
+    if len(days)<3 or len(winning_days)<2:
+        return False,label()+" · aún no repite en suficientes días"
+    split=days[len(days)*2//3]
+    older=[r for r in rows if date(r)<split]
+    newer=[r for r in rows if date(r)>=split]
+    stressed=lambda rs:sum(net-BTC_REPEAT_STRESS_CENTS*qty for _,net,qty in rs)
+    if len(older)<6 or len(newer)<4:
+        return False,label()+" · faltan cierres en la validación posterior"
+    if stressed(older)<=0 or stressed(newer)<=0 or 2*sum(r[1]>0 for r in newer)<=len(newer):
+        return False,label()+" · no repite ganancia neta con 2¢ extra por contrato"
+    return True,label()+" · repetición validada después de costos"
+
+def sss_main_scan(db, src, now, btc_shadow=None):
     for asset,series in zip(("BTC","ETH"),SERIES):
         ticker,points=sss_input(src,series,now)
         if not ticker:
@@ -775,15 +820,37 @@ def sss_main_scan(db, src, now):
         m=market(ticker)
         asof=time.time()
         candidates,reason=sss_candidates(ticker,points,spot,m,asof)
+        guarded=[]
         for sig in candidates:
             if time.time()-asof>3:
                 break
+            observed=time.time()
+            if asset=="BTC":
+                try: allowed,why=btc_repeat_verdict(db,btc_shadow,sig,observed)
+                except (sqlite3.Error,TypeError,ValueError,OverflowError):
+                    allowed,why=False,"BTC: historial no verificable"
+                if not allowed:
+                    guarded.append(why)
+                    if not db.execute("SELECT 1 FROM decisions WHERE id=?",(sig["id"],)).fetchone():
+                        with db:
+                            decide(db,sig,observed,"OMITIDA",why+" · solo prueba separada")
+                        if btc_shadow is not None:
+                            try:
+                                # One independent observation at a time, identical quote and fees.
+                                if not btc_shadow.execute("SELECT 1 FROM positions WHERE closed IS NULL").fetchone():
+                                    with btc_shadow:
+                                        enter(btc_shadow,sig,observed,get_market=lambda t:m if t==ticker else None,
+                                              make_notice=False)
+                            except (sqlite3.Error,ValueError):
+                                LOG.warning("BTC repeat shadow: observación no disponible")
+                    continue
             with db:
-                enter(db,sig,time.time(),get_market=lambda t:m if t==ticker else None)
+                enter(db,sig,observed,get_market=lambda t:m if t==ticker else None)
             if db.execute("SELECT 1 FROM groups WHERE id=?",(sig["id"],)).fetchone():
                 LOG.info("PAPER SSS COMPRA SIMULADA %s %s %s",asset,sig["sss_pattern"],ticker)
+                guarded=[]
                 break
-        yield asset,reason
+        yield asset," · ".join(guarded)+" · sin nueva entrada" if guarded else reason
 
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
@@ -792,6 +859,9 @@ def main():
     last_report=0
     last_old_review=0
     old_db=None
+    btc_shadow=None
+    last_btc_shadow=0
+    LOG.info("PAPER BTC repeat gate active · solo patrón ganador repetido · S1/S2/S3 · 12 / 3 días · ETH sin cambios")
     if SUPERVISOR_ENABLED:
         import threading
         threading.Thread(target=supervisor_run,name="rafa-experimental-supervisor",daemon=True).start()
@@ -799,9 +869,12 @@ def main():
         now=time.time()
         try:
             with db: manage(db,now)
+            if btc_shadow is None:
+                try: btc_shadow=init(BTC_REPEAT_SHADOW_DB)
+                except (OSError,sqlite3.Error): LOG.warning("BTC repeat shadow: registro no disponible")
             try:
                 with closing(source_open()) as src:
-                    diagnostic=dict(sss_main_scan(db,src,now))
+                    diagnostic=dict(sss_main_scan(db,src,now,btc_shadow))
             except sqlite3.Error:
                 diagnostic={"source":"Esperando el registro de cotizaciones de Rafa"}
                 LOG.warning("PAPER SSS esperando cotizaciones")
@@ -817,6 +890,15 @@ def main():
                     LOG.warning("PAPER SSS historial anterior pendiente de revisión")
                 last_old_review=now
             deliver(db,combo_enabled=False)
+            if btc_shadow is not None and now-last_btc_shadow>=8:
+                last_btc_shadow=now
+                try:
+                    with btc_shadow:
+                        manage(btc_shadow,time.time())
+                        # This ledger never delivers alerts or contributes to the bot's saldo.
+                        btc_shadow.execute("DELETE FROM notices")
+                except (OSError,sqlite3.Error,ValueError):
+                    LOG.warning("BTC repeat shadow: cierre pendiente de verificación")
             if now-last_report>=60:
                 LOG.info("PAPER SSS diagnóstico %s",diagnostic)
                 LOG.info("PAPER summary combo=%s individual=%s",stats(db,"COMBO")[:3],stats(db,"INDIVIDUAL")[:3])
