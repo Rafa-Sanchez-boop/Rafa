@@ -2731,7 +2731,16 @@ def mid_contract_analysis_signal(db, market, now):
     if direction in ("UP", "DOWN"):
         pattern_sig = _tg_mid_key(direction, market_score, path_score, short_score,
             flow_score, history_score, candle_score, learned_score, close_at-now)
-        if _tg_mid_repeated_loss(db, ticker, pattern_sig, now):
+        win_signature=json.dumps([BOT_VERSION,pattern_sig],separators=(",",":"))
+        if _tg_win_seen(db,"MID_5M",ticker):
+            return
+        losing=_tg_mid_repeated_loss(db,ticker,pattern_sig,now)
+        verdict=_tg_mid_winner(db,ticker,pattern_sig,win_signature,now)
+        if losing or not verdict[0]:
+            if losing:
+                verdict=(False,verdict[1],verdict[2],"pérdidas repetidas en alertas propias")
+            if _tg_win_hold(db,"MID_5M",ticker,win_signature,now,close_at,ticker,direction,result=verdict):
+                alerted_phases.add(alert_key)
             return
     if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         return
@@ -3537,13 +3546,17 @@ def check_results(db, now):
          baseline_direction TEXT NOT NULL, trial_direction TEXT NOT NULL,
          actual_direction TEXT, evaluated_at REAL)""")
     # Use Kalshi's official result field, never Kraken, for completed markets.
+    _tg_win_init(db)
     rows = db.execute("""SELECT ticker FROM (
             SELECT ticker FROM kalshi_only_alerts
             UNION SELECT btc_ticker AS ticker FROM kalshi_combo_forecasts
             UNION SELECT eth_ticker AS ticker FROM kalshi_combo_forecasts
             UNION SELECT ticker FROM kalshi_reversal_alert_events
             UNION SELECT ticker FROM kalshi_reversal_confirmation_trial_events
-        ) WHERE ticker NOT IN (SELECT ticker FROM kalshi_only_results)""").fetchall()
+            UNION SELECT btc_ticker FROM rafa_tg_win_observations_v1 WHERE close_at<=? AND issued>=?
+            UNION SELECT eth_ticker FROM rafa_tg_win_observations_v1 WHERE eth_ticker IS NOT NULL AND close_at<=? AND issued>=?
+        ) WHERE ticker NOT IN (SELECT ticker FROM kalshi_only_results)
+        """,(now,now-_TG_WIN_WINDOW,now,now-_TG_WIN_WINDOW)).fetchall()
     for (ticker,) in rows[-30:]:
         payload = get_json("/markets/" + ticker)
         market = payload.get("market", {}) if payload else {}
@@ -4328,6 +4341,123 @@ def _loss_guard_note(family, ticker, signature, rows):
     log.info("RAFA_LOSS_GUARD suppressed %s %s signature=%s cases=%s",
              family, ticker, signature, len(rows))
 
+# Approval is based on the same strategy, version, directional pattern and
+# official outcomes. Unsent observations never count as delivered alerts.
+_TG_WIN_WINDOW = 21*86400
+_TG_WIN_TZ = ZoneInfo("America/Chicago")
+
+def _tg_win_init(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS rafa_tg_win_observations_v1(
+        family TEXT NOT NULL, key TEXT NOT NULL, signature TEXT NOT NULL, issued REAL NOT NULL,
+        close_at REAL NOT NULL, btc_ticker TEXT NOT NULL, btc_direction TEXT NOT NULL,
+        eth_ticker TEXT, eth_direction TEXT,
+        PRIMARY KEY(family,key))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS rafa_tg_win_observations_v1_lookup
+        ON rafa_tg_win_observations_v1(family,signature,issued)""")
+
+def _tg_win_stats(rows):
+    unique = {}
+    for key, issued, hit in rows:
+        if hit in (0,1):
+            unique[key] = (float(issued),int(hit))
+    cases = sorted(unique.values())[-60:]
+    days = {}
+    for issued, hit in cases:
+        day = datetime.fromtimestamp(issued,_TG_WIN_TZ).date()
+        days.setdefault(day,[]).append(hit)
+    n, wins = len(cases),sum(hit for _,hit in cases)
+    if n<12 or len(days)<3 or sum(any(h) for h in days.values())<2:
+        return False, wins, n, "faltan apariciones ganadoras independientes"
+    order=sorted(days)
+    split=order[len(order)*2//3]
+    older=[h for day,x in days.items() if day<split for h in x]
+    later=[h for day,x in days.items() if day>=split for h in x]
+    passed=(len(older)>=6 and len(later)>=4 and 3*sum(older)>=2*len(older)
+            and 3*sum(later)>=2*len(later))
+    return passed,wins,n,"validado" if passed else "la estrategia no repite acierto en ambos tramos"
+
+def _tg_win_seen(db,family,key):
+    try:
+        _tg_win_init(db)
+        return db.execute("SELECT 1 FROM rafa_tg_win_observations_v1 WHERE family=? AND key=?",
+                          (family,key)).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+def _tg_win_hold(db,family,key,signature,now,close,btc_ticker,btc_direction,eth_ticker=None,eth_direction=None,result=None):
+    try:
+        _tg_win_init(db)
+        changed=db.execute("""INSERT OR IGNORE INTO rafa_tg_win_observations_v1
+           VALUES(?,?,?,?,?,?,?,?,?)""",(family,key,signature,now,close,btc_ticker,btc_direction,eth_ticker,eth_direction)).rowcount
+        if changed:
+            _,wins,n,reason=result or (False,0,0,"historial no validado")
+            log.info("RAFA_WIN_GATE shadow %s %s: %s (%s/%s); no se envió",family,key,reason,wins,n)
+        return True
+    except sqlite3.Error:
+        log.exception("RAFA_WIN_GATE no pudo guardar candidato %s; no se envió",family)
+        return False
+
+def _tg_win_shadow_rows(db,family,key,signature,now):
+    _tg_win_init(db)
+    return db.execute("""SELECT a.key,a.issued,
+       CASE WHEN (CASE WHEN lower(b.result)='yes' THEN 'UP' ELSE 'DOWN' END)=a.btc_direction
+         AND (a.eth_ticker IS NULL OR
+         (CASE WHEN lower(e.result)='yes' THEN 'UP' ELSE 'DOWN' END)=a.eth_direction)
+       THEN 1 ELSE 0 END
+       FROM rafa_tg_win_observations_v1 a
+       JOIN kalshi_only_results b ON b.ticker=a.btc_ticker
+       LEFT JOIN kalshi_only_results e ON e.ticker=a.eth_ticker
+       WHERE a.family=? AND a.signature=? AND a.key<>?
+       AND a.issued>=? AND a.issued<? AND a.close_at<=? AND b.observed_at<=?
+       AND lower(b.result) IN ('yes','no') AND (a.eth_ticker IS NULL OR
+         (e.observed_at<=? AND lower(e.result) IN ('yes','no')))""",
+       (family,signature,key,now-_TG_WIN_WINDOW,now,now,now,now)).fetchall()
+
+def _tg_mid_winner(db,ticker,sig,signature,now):
+    try:
+        _tg_mid_guard_init(db)
+        sent = db.execute("""SELECT a.ticker,a.issued,
+           CASE WHEN (CASE WHEN lower(r.result)='yes' THEN 'UP' ELSE 'DOWN' END)=a.direction THEN 1 ELSE 0 END
+           FROM rafa_mid_signal_patterns_v1 a JOIN kalshi_only_results r ON r.ticker=a.ticker
+           WHERE a.version=? AND a.sig=? AND a.ticker<>? AND a.issued>=? AND a.issued<?
+           AND r.observed_at<=? AND lower(r.result) IN ('yes','no')""",
+           (BOT_VERSION,sig,ticker,now-_TG_WIN_WINDOW,now,now)).fetchall()
+        return _tg_win_stats([*_tg_win_shadow_rows(db,"MID_5M",ticker,signature,now),*sent])
+    except (sqlite3.Error,ValueError,TypeError):
+        log.exception("RAFA_WIN_GATE MID history unavailable")
+        return False,0,0,"historial no verificable"
+
+def _tg_combo_winner_key(btc,eth):
+    try:
+        if not all(isinstance(x.get("components"),dict) and x.get("weights_used") and
+                   all(x["components"].get(k) is not None for k in ("level","market","spot"))
+                   for x in (btc,eth)):
+            return None
+        sig=tuple(_combo_pattern_signature(x["asset"],x["direction"],x["components"]) for x in (btc,eth))
+        weights=tuple(json.dumps(x["weights_used"],separators=(",",":"),sort_keys=True) for x in (btc,eth))
+        return json.dumps([COMBO_RULE_VERSION,*sig,*weights],separators=(",",":")),sig,weights
+    except (KeyError,TypeError,ValueError):
+        return None
+
+def _tg_combo_winner(db,key,match,now):
+    if match is None:return False,0,0,"estrategia sin huella exacta"
+    signature,sig,weights=match
+    try:
+        sent=db.execute("""SELECT a.combo_key,a.issued_at,(a.is_correct=1 AND b.is_correct=1)
+            FROM kalshi_combo_leg_outcomes a
+            JOIN kalshi_combo_leg_outcomes b ON a.combo_key=b.combo_key AND b.asset='ETH'
+            JOIN kalshi_combo_forecasts f ON f.combo_key=a.combo_key
+            WHERE a.asset='BTC' AND a.combo_version=? AND b.combo_version=?
+            AND a.pattern_key=? AND b.pattern_key=? AND a.weights_json=? AND b.weights_json=?
+            AND f.alert_sent=1 AND a.combo_key<>? AND a.issued_at>=? AND a.issued_at<?
+            AND a.recorded_at<=? AND b.recorded_at<=? AND f.close_at<=?""",
+            (COMBO_RULE_VERSION,COMBO_RULE_VERSION,*sig,*weights,key,now-_TG_WIN_WINDOW,now,now,now,now)).fetchall()
+        return _tg_win_stats([*_tg_win_shadow_rows(db,"COMBO",key,signature,now),*sent])
+    except (sqlite3.Error,ValueError,TypeError):
+        log.exception("RAFA_WIN_GATE combo history unavailable")
+        return False,0,0,"historial no verificable"
+
+
 def _tg_mid_key(direction, market, path, recent, flow, history, candle, learned, remaining):
     # Tuple of the actual input votes of the MID_5M score; not a direction-only block.
     def mark(v):
@@ -4434,7 +4564,17 @@ def send_btc_eth_combo(db, btc_market, eth_market, now):
             combo_key, pair_hits, pair_n, pair_accuracy*100,
             COMBO_MIN_SETTLED, COMBO_MIN_JOINT_ACCURACY*100)
         return
-    if _tg_combo_repeated_loss(db, combo_key, btc_leg, eth_leg, now):
+    if _tg_win_seen(db,"COMBO",combo_key):
+        return
+    match=_tg_combo_winner_key(btc_leg,eth_leg)
+    losing=_tg_combo_repeated_loss(db,combo_key,btc_leg,eth_leg,now)
+    verdict=_tg_combo_winner(db,combo_key,match,now)
+    if losing or not verdict[0]:
+        if losing:
+            verdict=(False,verdict[1],verdict[2],"pérdidas repetidas en alertas propias")
+        if match is not None:
+            _tg_win_hold(db,"COMBO",combo_key,match[0],now,btc_close,
+                         btc_leg["ticker"],btc_leg["direction"],eth_leg["ticker"],eth_leg["direction"],verdict)
         return
     btc_move_label = "Subida" if btc_leg["direction"] == "UP" else "Bajada"
     eth_move_label = "Subida" if eth_leg["direction"] == "UP" else "Bajada"
@@ -4969,6 +5109,7 @@ def telegram_test_once():
 def main():
     log.info("Kalshi BTC15M adaptive alerts and BTC+ETH combos; no automatic trading")
     log.info("RAFA_LOSS_GUARD active for BTC MID_5M and regular BTC+ETH combo")
+    log.info("RAFA_WIN_GATE active: MID_5M and regular BTC+ETH combo; same strategy and pattern, 12 settlements, 3 days; no orders")
     btc_assistant.register_commands()
     previous_mode = None
     while True:
