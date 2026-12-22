@@ -87,6 +87,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_quality_gate": "Paused; preserve confidence and settlement data for evaluation without suppressing combo alerts",
     "learning": "Every 3 hours, review combo-only accuracy from official BTC/ETH settlements; after enough examples, fit bounded per-asset weights and keep every accepted version in persistent history",
     "combo_learning_minimums": {"recent_pairs": COMBO_REVIEW_MIN_PAIRS, "training_legs": COMBO_TRAIN_MIN_LEGS, "poor_pair_accuracy": COMBO_POOR_PAIR_ACCURACY},
+    "telegram_q_learning": {"version": "tg-q-terminal-v1", "families": ["MID_5M", "COMBO"], "reward": "official direction hit +1, miss -1.25; additional veto only", "same_pattern_only": True},
     "automatic_orders": False,
 }, separators=(",", ":"), sort_keys=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -4376,6 +4377,56 @@ def _tg_win_stats(rows):
             and 3*sum(later)>=2*len(later))
     return passed,wins,n,"validado" if passed else "la estrategia no repite acierto en ambos tramos"
 
+# Contextual terminal Q-learning: the state is the existing exact strategy
+# signature (including direction, features, family and strategy version).
+# Outcomes are official settlement accuracy, not dollars, and are stored by
+# the existing memory. Replay after restart is deterministic and bounded.
+_TG_Q_VERSION = "tg-q-terminal-v1"
+def _tg_q_stats(rows, now):
+    unique = {}
+    for key, issued, hit in rows:
+        if hit not in (0, 1):
+            continue
+        issued = float(issued)
+        if not math.isfinite(issued) or not now-_TG_WIN_WINDOW <= issued < now:
+            continue
+        if key in unique and unique[key][1] != int(hit):
+            # A contradictory duplicate is not reliable evidence.
+            unique[key] = (issued, None)
+        elif key not in unique or unique[key][1] is not None:
+            unique[key] = (issued, int(hit))
+    cases = sorted((t,str(key),h) for key,(t,h) in unique.items() if h is not None)[-32:]
+    q = 0.0
+    for _, _, hit in cases:
+        reward = 1.0 if hit else -1.25
+        q += 0.12 * (reward-q)  # terminal Q update, gamma=0
+    recent = cases[-12:]
+    n = len(recent)
+    hits = sum(hit for _,_,hit in recent)
+    days = len({datetime.fromtimestamp(t,_TG_WIN_TZ).date() for t,_,_ in recent})
+    enough = n >= 8 and days >= 3
+    blocked = enough and n-hits >= 5 and hits/n <= .375 and q < -.25
+    proven = enough and hits/n >= 2/3 and q > .20
+    return {"q":round(q,4),"n":n,"hits":hits,"days":days,
+            "status":"BLOCKED" if blocked else "PROVEN" if proven else "OBSERVE",
+            "blocked":blocked}
+
+def _tg_q_verdict(rows,family,key,now):
+    # Q is an additional live veto, never a bypass of the established winner
+    # gate or repeated-loss guard. One failed prediction cannot cause a veto.
+    prior = _tg_win_stats(rows)
+    try:
+        q = _tg_q_stats(rows,now)
+        allowed = prior[0] and not q["blocked"]
+        log.info("RAFA_Q_LEARNING %s %s %s q=%.4f hits=%d/%d days=%d gate=%s",
+                 family,key,q["status"],q["q"],q["hits"],q["n"],q["days"],
+                 "ALLOW" if allowed else "HOLD")
+        if q["blocked"]:
+            return False,prior[1],prior[2],"Q-Learning: pérdidas repetidas recientes del mismo patrón"
+    except (TypeError,ValueError,OverflowError,OSError):
+        log.exception("RAFA_Q_LEARNING history invalid; prior winner gate unchanged")
+    return prior
+
 def _tg_win_seen(db,family,key):
     try:
         _tg_win_init(db)
@@ -4422,7 +4473,7 @@ def _tg_mid_winner(db,ticker,sig,signature,now):
            WHERE a.version=? AND a.sig=? AND a.ticker<>? AND a.issued>=? AND a.issued<?
            AND r.observed_at<=? AND lower(r.result) IN ('yes','no')""",
            (BOT_VERSION,sig,ticker,now-_TG_WIN_WINDOW,now,now)).fetchall()
-        return _tg_win_stats([*_tg_win_shadow_rows(db,"MID_5M",ticker,signature,now),*sent])
+        return _tg_q_verdict([*_tg_win_shadow_rows(db,"MID_5M",ticker,signature,now),*sent],"MID_5M",ticker,now)
     except (sqlite3.Error,ValueError,TypeError):
         log.exception("RAFA_WIN_GATE MID history unavailable")
         return False,0,0,"historial no verificable"
@@ -4452,7 +4503,7 @@ def _tg_combo_winner(db,key,match,now):
             AND f.alert_sent=1 AND a.combo_key<>? AND a.issued_at>=? AND a.issued_at<?
             AND a.recorded_at<=? AND b.recorded_at<=? AND f.close_at<=?""",
             (COMBO_RULE_VERSION,COMBO_RULE_VERSION,*sig,*weights,key,now-_TG_WIN_WINDOW,now,now,now,now)).fetchall()
-        return _tg_win_stats([*_tg_win_shadow_rows(db,"COMBO",key,signature,now),*sent])
+        return _tg_q_verdict([*_tg_win_shadow_rows(db,"COMBO",key,signature,now),*sent],"COMBO",key,now)
     except (sqlite3.Error,ValueError,TypeError):
         log.exception("RAFA_WIN_GATE combo history unavailable")
         return False,0,0,"historial no verificable"
@@ -5110,6 +5161,7 @@ def main():
     log.info("Kalshi BTC15M adaptive alerts and BTC+ETH combos; no automatic trading")
     log.info("RAFA_LOSS_GUARD active for BTC MID_5M and regular BTC+ETH combo")
     log.info("RAFA_WIN_GATE active: MID_5M and regular BTC+ETH combo; same strategy and pattern, 12 settlements, 3 days; no orders")
+    log.info("RAFA_Q_LEARNING active %s: live veto on repeated losses, same official settlement memory, no orders",_TG_Q_VERSION)
     btc_assistant.register_commands()
     previous_mode = None
     while True:
