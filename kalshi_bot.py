@@ -1704,6 +1704,105 @@ def kalshi_probability_target_signal(db, ticker, opened_at, now, close_at):
     }
 
 
+def ensure_unconfirmed_reversal_shadow(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS rafa_unconfirmed_reversal_shadow_v1
+      (ticker TEXT NOT NULL, family TEXT NOT NULL, issued REAL NOT NULL,
+       close_at REAL NOT NULL, direction TEXT NOT NULL, previous TEXT NOT NULL,
+       current_probability TEXT NOT NULL, eta INTEGER NOT NULL,
+       target70 INTEGER, official_result TEXT, covered INTEGER, signature TEXT,
+       PRIMARY KEY(ticker,family,issued))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS rafa_unconfirmed_reversal_pending_v1
+      ON rafa_unconfirmed_reversal_shadow_v1(close_at) WHERE official_result IS NULL""")
+
+
+def unconfirmed_reversal_signature(db, ticker, at, close_at, direction, probability):
+    """Use only quotes available before the alert. Incomplete history stays unknown."""
+    points = [(float(t), p) for t,value in db.execute(
+        """SELECT observed_at,yes_mid FROM kalshi_only_samples WHERE ticker=?
+        AND observed_at BETWEEN ? AND ? ORDER BY observed_at""",(ticker,at-60,at))
+        if (p:=dec(value)) is not None and 0<=p<=1]
+    if len(points)<4 or at-points[-1][0]>20 or points[-1][0]-points[0][0]<25:
+        return None
+    side = [p if direction=="UP" else Decimal("1")-p for _,p in points]
+    steps = [b-a for a,b in zip(side,side[1:])]
+    move = side[-1]-side[0]
+    momentum = "strong" if move>=Decimal(".06") else "steady" if move>=Decimal(".02") else "flat_or_against"
+    reversal = "choppy" if sum(x<0 for x in steps)>=2 else "clean"
+    rem = close_at-at
+    phase = "early" if rem>600 else "middle" if rem>300 else "late"
+    price = min(9,int(Decimal(str(probability))*10))
+    return f"{phase}/{price}/{momentum}/{reversal}"
+
+
+def store_unconfirmed_reversal(db, ticker, family, now, close_at, direction,
+                               previous, current_probability, eta):
+    # No notify() call and no insert in the delivered-alert ledger.
+    ensure_unconfirmed_reversal_shadow(db)
+    signature = unconfirmed_reversal_signature(db,ticker,now,close_at,direction,current_probability)
+    n = db.execute("""INSERT OR IGNORE INTO rafa_unconfirmed_reversal_shadow_v1
+      (ticker,family,issued,close_at,direction,previous,current_probability,eta,signature)
+      VALUES (?,?,?,?,?,?,?,?,?)""",
+      (ticker, family, now, close_at, direction, previous, str(current_probability), eta,signature)).rowcount
+    if n:
+        log.info("RAFA_GIRO_SHADOW hold %s %s %s->%s at=%.3f signature=%s",
+                 family,ticker,previous,direction,now,signature or "unknown")
+
+
+def audit_unconfirmed_reversals(db, now):
+    ensure_unconfirmed_reversal_shadow(db)
+    known = db.execute("""SELECT s.ticker,s.family,s.issued,s.close_at,s.direction,r.result,s.signature
+      FROM rafa_unconfirmed_reversal_shadow_v1 s
+      JOIN kalshi_only_results r ON r.ticker=s.ticker
+      WHERE s.close_at<=? AND s.official_result IS NULL AND r.result IN ('yes','no')
+      ORDER BY s.close_at LIMIT 100""",(now,)).fetchall()
+    for ticker,family,issued,close_at,direction,result,signature in known:
+        points = [(float(t),p) for t,value in db.execute(
+            """SELECT observed_at,yes_mid FROM kalshi_only_samples
+            WHERE ticker=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at""",
+            (ticker,issued,close_at))
+            if (p:=dec(value)) is not None and 0<=p<=1]
+        boundary = Decimal("0.70") if direction=="UP" else Decimal("0.30")
+        hit = any(p>=boundary if direction=="UP" else p<=boundary for _,p in points)
+        times = [issued]+[t for t,_ in points]+[close_at]
+        covered = len(points)>=2 and max(b-a for a,b in zip(times,times[1:]))<=90
+        reached = 1 if hit else 0 if covered else None
+        actual = "UP" if result=="yes" else "DOWN"
+        db.execute("""UPDATE rafa_unconfirmed_reversal_shadow_v1 SET target70=?,
+          official_result=?,covered=? WHERE ticker=? AND family=? AND issued=?""",
+          (reached,result,int(covered),ticker,family,issued))
+        log.info("RAFA_GIRO_SHADOW result %s %s %s at=%.3f target70=%s official=%s hit=%d signature=%s",
+                 family,ticker,direction,issued,"unknown" if reached is None else reached,
+                 actual,int(actual==direction),signature or "unknown")
+
+
+_unconfirmed_baseline_logged = False
+
+
+def log_unconfirmed_reversal_reference(db):
+    global _unconfirmed_baseline_logged
+    if _unconfirmed_baseline_logged:
+        return
+    ensure_kalshi_reversal_alert_events(db)
+    for label, table, clause, target in (
+        ("BTC_GIRO_70", "kalshi_reversal_alert_events", "a.event LIKE 'target_70_%'", "a.target_reached"),
+        ("GIRO_FUERTE", "kalshi_extreme_reversal_alerts", "1=1", "NULL")
+    ):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+            continue
+        rows = db.execute(f"""SELECT CASE WHEN a.ticker LIKE 'KXETH15M-%' THEN 'ETH' ELSE 'BTC' END,
+            MIN(a.sent_at),MAX(a.sent_at),COUNT(*),COUNT({target}),
+            SUM(CASE WHEN {target}=1 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN r.result IN ('yes','no') THEN 1 ELSE 0 END),
+            SUM(CASE WHEN (r.result='yes' AND a.direction='UP')
+                   OR (r.result='no' AND a.direction='DOWN') THEN 1 ELSE 0 END)
+            FROM {table} a LEFT JOIN kalshi_only_results r ON r.ticker=a.ticker
+            WHERE {clause} GROUP BY 1""").fetchall()
+        for asset,first,last,n,target_n,target_hits,official_n,official_hits in rows:
+            log.info("RAFA_GIRO_SHADOW reference %s %s first=%.0f last=%.0f n=%d target70=%d/%d official=%d/%d",
+                     label,asset,first,last,n,target_hits,target_n,official_hits,official_n)
+    _unconfirmed_baseline_logged = True
+
+
 def monitor_extreme_reversal(db, market, now, opened_at, close_at, yes_mid):
     """Privately alert when a 90%+ BTC/ETH favorite starts a strong projected reversal."""
     if not EXTREME_REVERSAL_ALERTS_ENABLED or opened_at is None or close_at is None:
@@ -1722,6 +1821,12 @@ def monitor_extreme_reversal(db, market, now, opened_at, close_at, yes_mid):
          projected_seconds INTEGER NOT NULL)""")
     if db.execute("SELECT 1 FROM kalshi_extreme_reversal_alerts WHERE ticker=?",
                   (ticker,)).fetchone():
+        alerted_phases.add(alert_key)
+        return
+
+    ensure_unconfirmed_reversal_shadow(db)
+    if db.execute("""SELECT 1 FROM rafa_unconfirmed_reversal_shadow_v1
+            WHERE ticker=? AND family='GIRO_FUERTE' LIMIT 1""",(ticker,)).fetchone():
         alerted_phases.add(alert_key)
         return
 
@@ -1781,28 +1886,9 @@ def monitor_extreme_reversal(db, market, now, opened_at, close_at, yes_mid):
         return
 
     eta = max(1, int(seconds_to_opposite_90))
-    current_down = Decimal("1")-current_yes
-    eta_label = f"{eta//60:02d}:{eta%60:02d}"
-    message = (
-        f"🚨 {asset} 15M · POSIBLE GIRO FUERTE {original} → {opposite}\n"
-        f"🧾 Contrato: {ticker}\n"
-        f"📊 Kalshi ahora: UP {current_yes:.0%} · DOWN {current_down:.0%}\n"
-        f"🎯 El lado {original} empezó en {start_favorite:.0%}; "
-        f"retroceso observado {pullback:.0%}.\n"
-        f"📉 Proyección de tendencia: posible {opposite} 90% en ~{eta_label}, "
-        f"antes del cierre.\n"
-        "Alerta privada y anticipada basada en la trayectoria reciente; "
-        "el giro puede no completarse."
-    )
-    if not notify(message, db=db):
-        return
-    db.execute("""INSERT OR IGNORE INTO kalshi_extreme_reversal_alerts
-        (ticker,direction,sent_at,start_probability,current_probability,projected_seconds)
-        VALUES (?,?,?,?,?,?)""",
-        (ticker, opposite, now, str(start_favorite), str(current_favorite), eta))
+    store_unconfirmed_reversal(db, ticker, "GIRO_FUERTE", now, close_at,
+                               opposite, original, probability_for_side(current_yes, opposite), eta)
     alerted_phases.add(alert_key)
-    log.info("Private extreme reversal alert sent: %s %s -> %s",
-             ticker, original, opposite)
 
 
 def ensure_kalshi_reversal_alert_events(db):
@@ -1953,6 +2039,15 @@ def monitor_kalshi_reversal(db, market, now, opened_at, close_at):
     if last_direction == direction:
         return
     is_reversal = last_direction is not None
+    if is_reversal:
+        store_unconfirmed_reversal(db, ticker, "BTC_GIRO_70", now, close_at,
+                                   direction, last_direction,
+                                   signal["current_probability"], signal["seconds_to_target"])
+        db.execute("""INSERT INTO kalshi_reversal_alert_state(ticker,last_direction,sent_at)
+            VALUES(?,?,?) ON CONFLICT(ticker) DO UPDATE SET
+            last_direction=excluded.last_direction,sent_at=excluded.sent_at""",
+            (ticker,direction,now))
+        return
 
     current_yes = signal["current_yes"]
     current_down = Decimal("1")-current_yes
@@ -3538,7 +3633,8 @@ def evaluate_combo_reviews(db, now):
 
 
 def check_results(db, now):
-    # Include shadow combo candidates so they can be calibrated against official settlements.
+    # Include shadow candidates for comparison against official settlements.
+    ensure_unconfirmed_reversal_shadow(db)
     ensure_combo_forecast_table(db)
     ensure_kalshi_reversal_alert_events(db)
     ensure_kalshi_reversal_confirmation_trial(db)
@@ -3554,10 +3650,11 @@ def check_results(db, now):
             UNION SELECT eth_ticker AS ticker FROM kalshi_combo_forecasts
             UNION SELECT ticker FROM kalshi_reversal_alert_events
             UNION SELECT ticker FROM kalshi_reversal_confirmation_trial_events
+            UNION SELECT ticker FROM rafa_unconfirmed_reversal_shadow_v1 WHERE close_at<=? AND issued>=?
             UNION SELECT btc_ticker FROM rafa_tg_win_observations_v1 WHERE close_at<=? AND issued>=?
             UNION SELECT eth_ticker FROM rafa_tg_win_observations_v1 WHERE eth_ticker IS NOT NULL AND close_at<=? AND issued>=?
         ) WHERE ticker NOT IN (SELECT ticker FROM kalshi_only_results)
-        """,(now,now-_TG_WIN_WINDOW,now,now-_TG_WIN_WINDOW)).fetchall()
+        """,(now,now-_TG_WIN_WINDOW,now,now-_TG_WIN_WINDOW,now,now-_TG_WIN_WINDOW)).fetchall()
     for (ticker,) in rows[-30:]:
         payload = get_json("/markets/" + ticker)
         market = payload.get("market", {}) if payload else {}
@@ -5125,6 +5222,11 @@ def scan(predictions_enabled=True):
                     send_btc_eth_combo(db, btc_market, eth_market, now)
         if now - last_results_check >= 60:
             check_results(db, now)
+            try:
+                audit_unconfirmed_reversals(db, now)
+                log_unconfirmed_reversal_reference(db)
+            except sqlite3.Error:
+                log.exception("RAFA_GIRO_SHADOW audit unavailable")
             last_results_check = now
         try:
             combo_quote_shadow_tick(db, time.time())
