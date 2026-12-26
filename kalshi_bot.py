@@ -595,7 +595,9 @@ def _rad24_worker(q,key,auth):
     from queue import Empty
     path=os.path.join(os.path.dirname(DB_PATH) or ".", "rafa_radar24_outbox.sqlite3")
     headers={"X-Rafa-Ingest":key,"OAI-Sites-Authorization":"Bearer "+auth,"Origin":_RAD24_ORIGIN}
-    last_sample=last_warning=0
+    last_sample=last_warning=last_cb=0
+    cb_at=0
+    cb_candles=[]
     pending=None
     session=requests.Session()
     def send(route,body):
@@ -614,7 +616,20 @@ def _rad24_worker(q,key,auth):
                 now=time.time()
                 if now-last_sample>=25:
                     last_sample=now
-                    r=send("/api/sample",{})
+                    if now-last_cb>=55:
+                        last_cb=now
+                        try:
+                            rr=requests.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",
+                                params={"granularity":60,"start":datetime.fromtimestamp(now-2520,timezone.utc).isoformat(),
+                                        "end":datetime.fromtimestamp(now,timezone.utc).isoformat()},
+                                headers={"Accept":"application/json","User-Agent":"RafaRadar24/1.0"},timeout=4,allow_redirects=False)
+                            if rr.ok:
+                                rows=rr.json()
+                                if isinstance(rows,list):
+                                    cb_at=int(time.time());cb_candles=rows[:64]
+                        except (requests.RequestException,ValueError):
+                            pass
+                    r=send("/api/sample",{"cb_at":cb_at,"cb_candles":cb_candles} if now-cb_at<=55 else {})
                     if r.ok:
                         data=r.json()
                         log.info("RAFA_RADAR24 sample ticker=%s usable=%s",data.get("ticker"),data.get("count"))
