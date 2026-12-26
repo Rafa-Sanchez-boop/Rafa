@@ -557,6 +557,87 @@ def alerts_paused(now=None):
     return False
 
 
+
+# Private monitor mirror: only predictions already accepted by Telegram for the owner.
+_RAD24_ORIGIN="https://rafa-radar-24.sapphirecrumb32.chatgpt.site"
+_rad24_queue=None
+
+def _rad24_is_market_alert(message):
+    import re
+    s=message.casefold()
+    if "prueba de telegram" in s:
+        return False
+    head="\n".join(s.splitlines()[:4])
+    return bool(re.search(r"\b(?:btc|eth|bitcoin|ethereum|kalshi)\b|\bkx(?:btc|eth)15m-",s) and
+        re.search(r"\b(?:radar|predicci[oó]n|señal|alerta|giro|proyecci[oó]n|pron[oó]stico|combo|cierre|apertura|rebote|forecast|momentum|impulso|liquidaci[oó]n)\b",head))
+
+def _rad24_enqueue(msg, telegram_id):
+    if _rad24_queue is None or not isinstance(telegram_id,int) or not _rad24_is_market_alert(msg):
+        return
+    from hashlib import sha256
+    try:
+        k=sha256(("owner-market-alert:"+str(telegram_id)).encode()).hexdigest()
+        _rad24_queue.put_nowait((k,int(time.time()),msg))
+    except Exception:
+        log.warning("RAFA_RADAR24 mirror queue unavailable; Telegram unchanged")
+
+def _rad24_start():
+    global _rad24_queue
+    from queue import Queue
+    from threading import Thread
+    key=os.getenv("RAFA_RADAR24_INGEST","")
+    auth=os.getenv("RAFA_RADAR24_SITES_AUTH","")
+    if key and auth and _rad24_queue is None:
+        _rad24_queue=Queue(256)
+        Thread(target=_rad24_worker,args=(_rad24_queue,key,auth),daemon=True,name="rafa-radar24-mirror").start()
+
+def _rad24_worker(q,key,auth):
+    from queue import Empty
+    path=os.path.join(os.path.dirname(DB_PATH) or ".", "rafa_radar24_outbox.sqlite3")
+    headers={"X-Rafa-Ingest":key,"OAI-Sites-Authorization":"Bearer "+auth,"Origin":_RAD24_ORIGIN}
+    last_sample=last_warning=0
+    pending=None
+    session=requests.Session()
+    def send(route,body):
+        return session.post(_RAD24_ORIGIN+route,json=body,headers=headers,timeout=7,allow_redirects=False)
+    while True:
+        try:
+            if pending is None:
+                try:pending=q.get(timeout=3)
+                except Empty:pass
+            with sqlite3.connect(path,timeout=1) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY,at INT,text TEXT)")
+                if pending:
+                    db.execute("INSERT OR IGNORE INTO pending VALUES(?,?,?)",pending)
+                    db.commit()
+                    pending=None
+                now=time.time()
+                if now-last_sample>=25:
+                    last_sample=now
+                    r=send("/api/sample",{})
+                    if r.ok:
+                        data=r.json()
+                        log.info("RAFA_RADAR24 sample ticker=%s usable=%s",data.get("ticker"),data.get("count"))
+                    elif now-last_warning>=120:
+                        last_warning=now
+                        log.warning("RAFA_RADAR24 sampling HTTP %s; Telegram unchanged",r.status_code)
+                for ident,at,body in db.execute("SELECT id,at,text FROM pending ORDER BY at LIMIT 4").fetchall():
+                    r=send("/api/telegram-ingest",{"id":ident,"at":at,"text":body})
+                    if r.status_code==201:
+                        db.execute("DELETE FROM pending WHERE id=?",(ident,))
+                        db.commit()
+                        log.info("RAFA_RADAR24 mirrored owner prediction")
+                    else:
+                        if now-last_warning>=120:
+                            last_warning=now
+                            log.warning("RAFA_RADAR24 mirror HTTP %s; Telegram unchanged",r.status_code)
+                        break
+        except Exception as e:
+            if time.time()-last_warning>=120:
+                last_warning=time.time()
+                log.warning("RAFA_RADAR24 bridge unavailable (%s); Telegram unchanged",type(e).__name__)
+            time.sleep(2)
+
 def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
     if broadcast and alerts_paused():
         log.info("Broadcast notification suppressed until ALERTS_PAUSED_UNTIL")
@@ -587,7 +668,9 @@ def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
         recipient_photo = photo if (not broadcast or is_owner) else None
         try:
             response = None
+            copied_text = recipient_msg[:4000]
             if recipient_photo is not None:
+                copied_text = recipient_msg[:1024]
                 response = http.post(
                     "https://api.telegram.org/bot" + TOKEN + "/sendPhoto",
                     data={"chat_id": recipient, "caption": recipient_msg[:1024]},
@@ -595,11 +678,17 @@ def notify(msg, db=None, broadcast=False, photo=None, subscriber_msg=None):
                 if response.status_code in (400, 413, 415):
                     response = None
             if response is None:
+                copied_text = recipient_msg[:4000]
                 response = http.post(
                     "https://api.telegram.org/bot" + TOKEN + "/sendMessage",
                     json={"chat_id": recipient, "text": recipient_msg[:4000]}, timeout=15)
             if response.ok and response.json().get("ok"):
                 delivered = True
+                if recipient == owner_id:
+                    try:
+                        _rad24_enqueue(copied_text, response.json().get('result',{}).get('message_id'))
+                    except Exception:
+                        log.warning('RAFA_RADAR24 mirror skipped; Telegram unchanged')
             elif broadcast and db is not None and response.status_code in (400, 403):
                 # A user may have blocked the bot or deleted their Telegram account.
                 db.execute("DELETE FROM telegram_subscribers WHERE chat_id=?",
@@ -5266,6 +5355,7 @@ def main():
     log.info("RAFA_WIN_GATE active: MID_5M and regular BTC+ETH combo; same strategy and pattern, 12 settlements, 3 days; no orders")
     log.info("RAFA_Q_LEARNING active %s: live veto on repeated losses, same official settlement memory, no orders",_TG_Q_VERSION)
     btc_assistant.register_commands()
+    _rad24_start()
     previous_mode = None
     while True:
         mode, local_now = daily_bot_schedule()
