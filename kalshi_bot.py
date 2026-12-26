@@ -581,6 +581,210 @@ def _rad24_enqueue(msg, telegram_id):
     except Exception:
         log.warning("RAFA_RADAR24 mirror queue unavailable; Telegram unchanged")
 
+class _RadarL2Book:
+    """Public BTC/USD L2, independent of order routing and Telegram."""
+    def __init__(self, venue, depth=10):
+        from collections import deque
+        self.venue, self.depth = venue, depth
+        self.bids, self.asks = {}, {}
+        self.samples = deque(maxlen=80)
+        self.quote = None
+        self.trade = None
+        self.ready = False
+        self.last_sample = 0.0
+
+    @staticmethod
+    def _clock(value):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    @staticmethod
+    def _kr_crc(asks, bids):
+        from zlib import crc32
+        def digits(x):
+            return format(x, "f").replace(".", "").lstrip("0")
+        return crc32("".join(digits(p)+digits(q) for p,q in (*asks,*bids)).encode())
+
+    def _update(self, book, p, q):
+        p, q = Decimal(str(p)), Decimal(str(q))
+        if not p.is_finite() or not q.is_finite() or p<=0 or q<0:
+            raise ValueError("invalid book level")
+        if q == 0:
+            book.pop(p, None)
+        else:
+            # Replace equal numeric keys with the precision received from the venue.
+            book.pop(p, None)
+            book[p] = q
+
+    def feed(self, msg, received):
+        from heapq import nlargest, nsmallest
+        if self.venue=="CB":
+            kind=msg.get("type")
+            if kind=="error":
+                raise ValueError("Coinbase book subscription failed")
+            if msg.get("product_id")!="BTC-USD":
+                return
+            if kind=="snapshot":
+                self.bids.clear()
+                self.asks.clear()
+                self.samples.clear()
+                self.quote=None
+                self.last_sample=0.0
+                for key,book in (("bids",self.bids),("asks",self.asks)):
+                    for p,q in msg.get(key,[]):
+                        self._update(book,p,q)
+                self.ready=True
+                return
+            if kind!="l2update" or not self.ready:
+                return
+            for side,p,q in msg.get("changes",[]):
+                if side not in ("buy","sell"):
+                    raise ValueError("invalid book side")
+                self._update(self.bids if side=="buy" else self.asks,p,q)
+            exchange_time=self._clock(msg.get("time"))
+        else:
+            if msg.get("method")=="subscribe" and msg.get("success") is False:
+                raise ValueError("Kraken subscription failed")
+            if msg.get("channel")=="trade":
+                for row in msg.get("data",[]):
+                    stamp=self._clock(row.get("timestamp"))
+                    p=float(row.get("price",0))
+                    if row.get("symbol")=="BTC/USD" and stamp and p>0 and received-8<=stamp<=received+1:
+                        if not self.trade or stamp>=self.trade["at"]:
+                            self.trade=dict(at=stamp,price=p)
+                return
+            if msg.get("channel")!="book" or not msg.get("data"):
+                return
+            body=msg["data"][0]
+            if body.get("symbol")!="BTC/USD":
+                return
+            snap=msg.get("type")=="snapshot"
+            if snap:
+                self.bids.clear()
+                self.asks.clear()
+                self.samples.clear()
+                self.quote=None
+                self.last_sample=0.0
+            elif not self.ready or msg.get("type")!="update":
+                return
+            for key,book in (("bids",self.bids),("asks",self.asks)):
+                for row in body.get(key,[]):
+                    self._update(book,row["price"],row["qty"])
+            bids=sorted(self.bids.items(),reverse=True)[:self.depth]
+            asks=sorted(self.asks.items())[:self.depth]
+            self.bids,self.asks=dict(bids),dict(asks)
+            if len(bids)<self.depth or len(asks)<self.depth or self._kr_crc(asks,bids)!=body.get("checksum"):
+                raise ValueError("Kraken book checksum mismatch")
+            self.ready=True
+            if snap:
+                return
+            exchange_time=self._clock(body.get("timestamp"))
+        if not exchange_time or not received-4<=exchange_time<=received+1 or received-self.last_sample<.45:
+            return
+        bids=nlargest(5,self.bids.items())
+        asks=nsmallest(5,self.asks.items())
+        if len(bids)<5 or len(asks)<5 or bids[0][0]>=asks[0][0]:
+            raise ValueError("crossed or incomplete public book")
+        self.last_sample=received
+        b=sum(float(q)/(i+1) for i,(_,q) in enumerate(bids))
+        a=sum(float(q)/(i+1) for i,(_,q) in enumerate(asks))
+        if a+b<=0:
+            return
+        price=float((asks[0][0]+bids[0][0])/2)
+        spread=float(asks[0][0]-bids[0][0])/price*100
+        self.samples.append((exchange_time,price,(b-a)/(b+a)))
+        prior=[x for x in self.samples if exchange_time-18<=x[0]<=exchange_time]
+        recent=[x for x in prior if x[0]>=exchange_time-7]
+        self.quote=None
+        if len(recent)<4 or recent[-1][0]-recent[0][0]<3 or not prior or exchange_time-prior[0][0]<9:
+            return
+        current=(b-a)/(b+a)
+        aligned=sum(z[2]*current>0 for z in recent)/len(recent)
+        sustained=(sum(z[2] for z in recent)/len(recent))
+        balance=(math.copysign(min(abs(current),abs(sustained)),current)
+                 if current*sustained>0 and aligned>=.75 else 0.0)
+        self.quote=dict(at=exchange_time,price=price,first=prior[0][1],balance=balance,
+                        volume=b+a,n=len(recent),spread=spread)
+
+
+def _rad24_l2_worker(key, auth):
+    import threading
+    live={}
+    endpoints={
+        "CB":("wss://ws-feed.exchange.coinbase.com",
+              [{"type":"subscribe","product_ids":["BTC-USD"],"channels":["level2_batch"]}]),
+        "KR":("wss://ws.kraken.com/v2",
+              [{"method":"subscribe","params":{"channel":"book","symbol":["BTC/USD"],"depth":10}},
+               {"method":"subscribe","params":{"channel":"trade","symbol":["BTC/USD"],"snapshot":False}}])
+    }
+    def stream(venue):
+        import websocket
+        delay=1
+        last_notice=0
+        while True:
+            socket=None
+            state=_RadarL2Book(venue)
+            live[venue]=state
+            try:
+                url,subscriptions=endpoints[venue]
+                socket=websocket.create_connection(url,timeout=12,enable_multithread=False)
+                since=time.monotonic()
+                for command in subscriptions:
+                    socket.send(json.dumps(command))
+                while True:
+                    msg=socket.recv()
+                    if not msg:
+                        raise ValueError("public book disconnected")
+                    state.feed(json.loads(msg,parse_float=Decimal),time.time())
+                    if state.quote and delay!=1:
+                        delay=1
+                    if not state.quote and time.monotonic()-since>90:
+                        raise ValueError("public book not current")
+                    if state.last_sample and time.time()-state.last_sample>20:
+                        raise ValueError("public book stale")
+            except Exception as exc:
+                live[venue]=None
+                if time.time()-last_notice>=60:
+                    log.warning("RAFA_RADAR_L2 reconnect venue=%s kind=%s",venue,type(exc).__name__)
+                    last_notice=time.time()
+            finally:
+                if socket is not None:
+                    try:socket.close(timeout=1)
+                    except Exception:pass
+            time.sleep(delay)
+            delay=min(30,delay*2)
+    for venue in endpoints:
+        threading.Thread(target=stream,args=(venue,),daemon=True,name="rafa-l2-"+venue).start()
+    session=requests.Session()
+    headers={"X-Rafa-Ingest":key,"OAI-Sites-Authorization":"Bearer "+auth,"Origin":_RAD24_ORIGIN}
+    last_send=0.0
+    last_status=None
+    heartbeat=0.0
+    while True:
+        now=time.time()
+        pace=4.0 if now%900<335 else 16.0
+        if now-last_send>=pace:
+            last_send=now
+            try:
+                k,c=live.get("KR"),live.get("CB")
+                frame={"KR":k.quote if k else None,"CB":c.quote if c else None,"trade":k.trade if k else None}
+                response=session.post(_RAD24_ORIGIN+"/api/lead-l2",json=frame,headers=headers,
+                                      timeout=5,allow_redirects=False)
+                report=response.json().get("books",{}) if response.status_code==201 else {}
+                status=(response.status_code,report.get("CB") is not None,report.get("KR") is not None)
+                if status!=last_status or now-heartbeat>=300:
+                    log.info("RAFA_RADAR_L2 http=%s coinbase=%s kraken=%s ages_ms=%s",
+                             *status, report)
+                    last_status,heartbeat=status,now
+            except (requests.RequestException,ValueError,AttributeError):
+                if now-heartbeat>=60:
+                    log.warning("RAFA_RADAR_L2 site heartbeat unavailable")
+                    heartbeat=now
+        time.sleep(.35)
+
+
 def _rad24_start():
     global _rad24_queue
     from queue import Queue
@@ -590,6 +794,7 @@ def _rad24_start():
     if key and auth and _rad24_queue is None:
         _rad24_queue=Queue(256)
         Thread(target=_rad24_worker,args=(_rad24_queue,key,auth),daemon=True,name="rafa-radar24-mirror").start()
+        Thread(target=_rad24_l2_worker,args=(key,auth),daemon=True,name="rafa-radar-l2-watch").start()
 
 def _rad24_worker(q,key,auth):
     from queue import Empty
