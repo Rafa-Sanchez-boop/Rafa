@@ -2760,6 +2760,81 @@ def maybe_send_owner_operation(db, market, now, direction, score, mid, bid, ask,
              ticker, direction, entry_price, score, accuracy_count)
 
 
+def _mid5m_audit_init(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS rafa_mid5m_reasons_v1 (
+        ticker TEXT PRIMARY KEY, observed_at REAL NOT NULL, close_at REAL NOT NULL,
+        version TEXT NOT NULL, direction TEXT NOT NULL, channel TEXT NOT NULL,
+        favorite TEXT, snapshot TEXT NOT NULL,
+        official TEXT, assessment TEXT, assessed_at REAL
+    )""")
+
+
+def _mid5m_save_reason(db, ticker, now, close_at, direction, channel, snapshot):
+    # Use only information present at prediction time; never revise it after settlement.
+    try:
+        _mid5m_audit_init(db)
+        mid = snapshot["kalshi"]["mid"]
+        favorite = "UP" if mid > .5 else "DOWN" if mid < .5 else None
+        changed = db.execute("""INSERT OR IGNORE INTO rafa_mid5m_reasons_v1
+            (ticker,observed_at,close_at,version,direction,channel,favorite,snapshot)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (ticker, now, close_at, BOT_VERSION, direction, channel, favorite,
+             json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")))).rowcount
+        if changed:
+            log.info("RAFA_MID5M_REASON_SAVED ticker=%s channel=%s direction=%s favorite=%s",
+                     ticker, channel, direction, favorite or "TIE")
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        log.exception("RAFA_MID5M_REASON save failed; alerts unchanged")
+
+
+def _mid5m_assess_reason(direction, favorite, official, snapshot):
+    terms = snapshot["terms"]
+    sign = 1 if direction == "UP" else -1
+    support = sorted((name for name in terms if terms[name]*sign > 0),
+                     key=lambda name: abs(terms[name]), reverse=True)
+    against = sorted((name for name in terms if terms[name]*sign < 0),
+                     key=lambda name: abs(terms[name]), reverse=True)
+    return {"hit": direction == official,
+            "favorite_hit": favorite == official if favorite else None,
+            "aligned_favorite": direction == favorite if favorite else None,
+            "support": support[:3], "against": against[:3],
+            "wrong_side_drivers": support[:3] if direction != official else [],
+            "note": "Contribuciones previas, no causas demostradas"}
+
+
+def _mid5m_settle_reasons(db, now):
+    _mid5m_audit_init(db)
+    results = db.execute("""SELECT a.ticker,a.direction,a.favorite,a.snapshot,a.channel,
+                                    lower(r.result),a.observed_at
+          FROM rafa_mid5m_reasons_v1 a JOIN kalshi_only_results r ON r.ticker=a.ticker
+          WHERE a.official IS NULL AND a.close_at<=? AND lower(r.result) IN ('yes','no')
+          ORDER BY a.observed_at LIMIT 64""", (now,)).fetchall()
+    report = []
+    for ticker, direction, favorite, payload, channel, result, observed in results:
+        official = "UP" if result == "yes" else "DOWN"
+        snapshot = json.loads(payload)
+        assessment = _mid5m_assess_reason(direction, favorite, official, snapshot)
+        db.execute("""UPDATE rafa_mid5m_reasons_v1 SET official=?, assessment=?, assessed_at=?
+                     WHERE ticker=? AND official IS NULL""",
+                   (official, json.dumps(assessment, ensure_ascii=False, separators=(",", ":")), now, ticker))
+        report.append(dict(ticker=ticker, observed_at=observed, channel=channel,
+                           direction=direction, favorite=favorite, official=official,
+                           **assessment, snapshot=snapshot))
+    return report
+
+
+def _mid5m_review_reasons(now):
+    # The market is resolved by the existing official-settlement pipeline, no extra requests.
+    try:
+        with db_open() as db:
+            report = _mid5m_settle_reasons(db, now)
+        for row in report:
+            log.info("RAFA_MID5M_REASON_SETTLED %s",
+                     json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        log.exception("RAFA_MID5M_REASON review failed; alerts unchanged")
+
+
 def mid_contract_analysis_signal(db, market, now):
     """Send one owner-only closing-direction analysis after five minutes."""
     ticker = market.get("ticker", "")
@@ -2927,6 +3002,37 @@ def mid_contract_analysis_signal(db, market, now):
             f"{subscriber_acceptance_line(db)}\n"
             "Niveles BTC/USD aproximados; confirma el precio actual antes de entrar."
         )
+    reason_snapshot = None
+    if direction in ("UP", "DOWN"):
+        try:
+            def _finite_reason(x):
+                try:
+                    v = float(x)
+                    return v if math.isfinite(v) else None
+                except (ValueError, TypeError, OverflowError):
+                    return None
+            reason_snapshot = {
+                "phase": "MID_5M", "open_at": opened_at, "seconds_from_open": round(now-opened_at, 2),
+                "kalshi": {"bid": float(bid), "ask": float(ask), "mid": float(mid),
+                           "since_open": float(since_open_change), "last_minute": float(one_minute_change),
+                           "last_minute_available": bool(prior and now-prior[0] <= 35),
+                           "above_share": above_share, "crossings": crossings, "samples": len(path)},
+                "flow": {"up": _finite_reason(trade_flow["up_buys"]),
+                         "down": _finite_reason(trade_flow["down_buys"]), "n": trade_flow["trades"]},
+                "kraken": {interval: {key: _finite_reason(value.get(key)) for key in
+                            ("return", "last_body", "range", "volume", "closed_at")}
+                           for interval, value in candles.items()
+                           if interval in ("1", "5", "15") and isinstance(value, dict)},
+                "history": {"up": closed_up, "down": closed_down,
+                            "hit_rate": _finite_reason(accuracy), "n": accuracy_count},
+                "terms": {"market": .28*market_score, "early_move": .18*path_score,
+                          "last_minute": .14*short_score, "buying_flow": .16*flow_score,
+                          "previous_settlements": .12*history_score, "kraken": .08*candle_score,
+                          "learned_pattern": .04*learned_score},
+                "score": score, "trial": trial_direction
+            }
+        except (ValueError, TypeError, AttributeError, OverflowError, KeyError):
+            log.exception("RAFA_MID5M_REASON snapshot unavailable; alerts unchanged")
     pattern_sig = None
     if direction in ("UP", "DOWN"):
         pattern_sig = _tg_mid_key(direction, market_score, path_score, short_score,
@@ -2941,10 +3047,18 @@ def mid_contract_analysis_signal(db, market, now):
                 verdict=(False,verdict[1],verdict[2],"pérdidas repetidas en alertas propias")
             if _tg_win_hold(db,"MID_5M",ticker,win_signature,now,close_at,ticker,direction,result=verdict):
                 alerted_phases.add(alert_key)
+                if reason_snapshot is not None:
+                    reason_snapshot.update(pattern=pattern_sig, gate=dict(
+                        allowed=False, wins=verdict[1], n=verdict[2], reason=verdict[3]))
+                    _mid5m_save_reason(db, ticker, now, close_at, direction, "shadow", reason_snapshot)
             return
     if not notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message):
         return
     if pattern_sig:
+        if reason_snapshot is not None:
+            reason_snapshot.update(pattern=pattern_sig, gate=dict(
+                allowed=True, wins=verdict[1], n=verdict[2], reason=verdict[3]))
+            _mid5m_save_reason(db, ticker, now, close_at, direction, "sent", reason_snapshot)
         try:
             _tg_mid_guard_init(db)
             db.execute("INSERT OR IGNORE INTO rafa_mid_signal_patterns_v1 VALUES (?,?,?,?,?)",
@@ -5468,8 +5582,13 @@ def main():
     previous_mode = None
     shadow_counts_last = {}
     shadow_counts_next = 0.0
+    reason_review_next = 0.0
+    log.info("RAFA_MID5M_REASON active: pre-close snapshots and official results, no alert changes")
     while True:
         wall_now = time.time()
+        if wall_now >= reason_review_next:
+            reason_review_next = wall_now + 60
+            _mid5m_review_reasons(wall_now)
         if wall_now >= shadow_counts_next:
             shadow_counts_next = wall_now + 600
             _log_mid5m_shadow_counts(shadow_counts_last, wall_now)
