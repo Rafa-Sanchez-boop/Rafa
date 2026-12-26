@@ -5351,6 +5351,90 @@ def _flow_shadow_pressure(rows, at):
     return family,("UP" if side=="b" else "DOWN"),round(share,3),("followthrough" if move>=.0002 else "no_confirmation")
 
 
+
+def _tg_radar_vote_candles(rows, seen, coinbase=False):
+    # One vote per venue; use the last three CLOSED minutes, never candle color alone.
+    stop=int(seen//60)*60
+    pairs={int(r[0]):(float(r[3 if coinbase else 1]),float(r[4])) for r in rows
+           if len(r)>=5 and int(r[0])+60<=seen}
+    window=[pairs.get(stop-i*60) for i in (3,2,1)]
+    if not all(window) or any(not math.isfinite(y) or y<=0 for x in window for y in x):
+        return None
+    a,b,c=(x[1] for x in window)
+    start=window[0][0]
+    if a<b<c and c/start>=1.00025:return "UP"
+    if a>b>c and c/start<=.99975:return "DOWN"
+    return "NEUTRAL"
+
+
+def _tg_radar_summary(votes):
+    observed=[x for x in votes.values() if x in ("UP","DOWN","NEUTRAL")]
+    n=len(observed)
+    u,d=observed.count("UP"),observed.count("DOWN")
+    side=("UP" if u>d else "DOWN") if n>=3 and max(u,d)*3>=2*n and u!=d else None
+    return side,u,d,n
+
+
+def _tg_radar_tick(shadow, session, ticker, seen, expires, kraken_bars):
+    # Intended audience: private owner only (notify(..., broadcast=False)).
+    # Polymarket BTC Up/Down is context, not a Kalshi vote: different settlement index.
+    minute=int(seen//60)
+    old=shadow.execute("SELECT side,minute FROM radar_readings WHERE ticker=? ORDER BY minute DESC LIMIT 1",
+                       (ticker,)).fetchone()
+    if old and old[1]>=minute:
+        return
+    if expires-time.time()<120 or time.time()-seen>15:
+        return
+    k=_tg_radar_vote_candles(kraken_bars,seen)
+    cb=None
+    try:
+        h={"Accept":"application/json","User-Agent":"RafaTelegramRadar/1.0"}
+        r=session.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",
+                      params={"granularity":60,"start":datetime.fromtimestamp(seen-360,timezone.utc).isoformat(),
+                              "end":datetime.fromtimestamp(seen,timezone.utc).isoformat()},headers=h,timeout=3)
+        r.raise_for_status()
+        q=r.json()
+        if isinstance(q,list):cb=_tg_radar_vote_candles(q,seen,coinbase=True)
+    except Exception:
+        pass
+    book=market_feed.quote(ticker)  # WS quote is time- and sequence-checked by the feed.
+    y=None
+    candidate_price=None
+    if book:
+        bid,ask,mid=map(float,book)
+        if .02<=bid<=mid<=ask<=.98 and ask-bid<=.05:
+            y="UP" if mid>=.56 else "DOWN" if mid<=.44 else "NEUTRAL"
+    votes={"Coinbase":cb,"Kraken":k,"Kalshi":y}
+    side,up,down,n=_tg_radar_summary(votes)
+    if time.time()-seen>15:
+        return
+    if book and y and side:
+        candidate_price=ask if side=="UP" else 1-bid
+    shadow.execute("INSERT OR IGNORE INTO radar_readings VALUES (?,?,?,?,?,?,?,?)",
+       (ticker,minute,seen,side,up,down,n,json.dumps(votes)))
+    shadow.commit()
+    log.info("RAFA_TELEGRAM_RADAR read %s %s U=%s D=%s n=%s votes=%s",
+             ticker,side or "WAIT",up,down,n,votes)
+    if not side or old!=(side,minute-1) or alerts_paused() or daily_bot_schedule()[0]!="active":
+        return
+    if candidate_price is None or not (.05<=candidate_price<=.80) or expires-time.time()<120:
+        return
+    used=shadow.execute("INSERT OR IGNORE INTO radar_predictions VALUES (?,?,?,?,NULL,0)",
+                        (ticker,time.time(),side,json.dumps(votes))).rowcount
+    shadow.commit()  # A send that times out will not be retried as a duplicate.
+    if not used:
+        return
+    count=up if side=="UP" else down
+    message=(f"🔬 RADAR BTC 15m · Predicción experimental {side}\n"
+             f"{count}/{n} fuentes de acuerdo ({count/n:.0%}); UP {up}, DOWN {down}, neutras {n-up-down}.\n"
+             + " · ".join(f"{name} {vote or 'sin datos'}" for name,vote in votes.items())+
+             f"\nContrato: {ticker}.\nAcuerdo entre lecturas, no probabilidad de ganar. Sin órdenes.")
+    ok=notify(message,broadcast=False)
+    shadow.execute("UPDATE radar_predictions SET delivered=? WHERE ticker=?",(int(ok),ticker))
+    shadow.commit()
+    log.info("RAFA_TELEGRAM_RADAR prediction %s %s %s/%s private_sent=%s",ticker,side,count,n,ok)
+
+
 def _flow_shadow_worker(jobs):
     path=os.path.join(os.path.dirname(DB_PATH) or ".", "telegram_flow_shadow_v1.sqlite3")
     public="https://api.kraken.com/0/public/"
@@ -5371,8 +5455,16 @@ def _flow_shadow_worker(jobs):
                   (ticker TEXT,family TEXT,direction TEXT,issued REAL,expires REAL,
                    previous TEXT,detail TEXT,official TEXT,
                    PRIMARY KEY(ticker,family,direction))""")
+                shadow.execute('CREATE TABLE IF NOT EXISTS radar_readings (ticker TEXT,minute INT,ts REAL,side TEXT,up INT,down INT,n INT,votes TEXT, PRIMARY KEY (ticker,minute))')
+                shadow.execute('CREATE TABLE IF NOT EXISTS radar_predictions (ticker TEXT PRIMARY KEY,ts REAL,side TEXT,votes TEXT,official TEXT,delivered INT)')
                 # The existing Telegram DB is read-only here. No new alert ledger writes.
                 with sqlite3.connect("file:"+DB_PATH+"?mode=ro",uri=True,timeout=.25) as original:
+                    for (code,) in shadow.execute("SELECT ticker FROM radar_predictions WHERE official IS NULL LIMIT 100"):
+                        value=original.execute("SELECT result FROM kalshi_only_results WHERE ticker=?",(code,)).fetchone()
+                        actual={"yes":"UP","no":"DOWN","up":"UP","down":"DOWN"}.get(str(value[0]).lower()) if value else None
+                        if actual:
+                            shadow.execute("UPDATE radar_predictions SET official=? WHERE ticker=?",(actual,code))
+                            log.info("RAFA_TELEGRAM_RADAR settled %s %s",code,actual)
                     previous=original.execute("""SELECT direction FROM kalshi_only_alerts
                         WHERE ticker=? AND sent_at<=? AND direction IN ('UP','DOWN')
                         ORDER BY sent_at DESC LIMIT 1""",(ticker,seen)).fetchone()
@@ -5408,6 +5500,10 @@ def _flow_shadow_worker(jobs):
                         VALUES (?,?,?,?,?,?,?,NULL)""",(ticker,name,side,seen,expires,
                         previous[0] if previous else None,json.dumps(details))).rowcount
                     if n:log.info("RAFA_TELEGRAM_FLOW_SHADOW hold %s %s %s %s",ticker,name,side,details)
+                try:
+                    _tg_radar_tick(shadow, session, ticker, seen, expires, bars)
+                except Exception as radar_exc:
+                    log.info("RAFA_TELEGRAM_RADAR skipped %s (%s)",ticker,type(radar_exc).__name__)
         except Exception as exc:
             log.info("RAFA_TELEGRAM_FLOW_SHADOW skipped %s (%s); alerts unchanged",ticker,type(exc).__name__)
 
