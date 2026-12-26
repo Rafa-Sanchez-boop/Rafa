@@ -5364,6 +5364,55 @@ def telegram_test_once():
     else:
         log.error("Telegram diagnostic: test message failed or was not accepted")
 
+
+def _log_mid5m_shadow_counts(last_logged, now):
+    """Private, read-only daily sums. Never logs tickers or changes a signal."""
+    try:
+        local_now = datetime.fromtimestamp(now, ZoneInfo("America/Chicago"))
+        first_day = (local_now - timedelta(days=7)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        tomorrow = (local_now + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        from pathlib import Path
+        uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=0.25) as read_db:
+            rows = read_db.execute("""
+                SELECT s.issued, upper(s.btc_direction), lower(r.result)
+                FROM rafa_tg_win_observations_v1 s
+                LEFT JOIN kalshi_only_results r ON r.ticker=s.btc_ticker
+                WHERE s.family='MID_5M' AND s.issued>=? AND s.issued<?
+                ORDER BY s.issued
+            """, (first_day.timestamp(), tomorrow.timestamp())).fetchall()
+        totals = {}
+        for issued, direction, official in rows:
+            date = datetime.fromtimestamp(issued, ZoneInfo("America/Chicago")).date().isoformat()
+            if direction not in ("UP", "DOWN"):
+                continue
+            buckets = totals.setdefault(date, {"UP":[0,0,0], "DOWN":[0,0,0]})
+            if official not in ("yes", "no"):
+                buckets[direction][2] += 1
+            elif direction == ("UP" if official == "yes" else "DOWN"):
+                buckets[direction][0] += 1
+            else:
+                buckets[direction][1] += 1
+        for date, buckets in sorted(totals.items()):
+            up, down = buckets["UP"], buckets["DOWN"]
+            values = tuple(up + down)
+            if values == last_logged.get(date):
+                continue
+            log.info("RAFA_MID5M_SHADOW_DAILY date_ct=%s total=%d wins=%d losses=%d pending=%d up=%d/%d/%d down=%d/%d/%d",
+                     date, sum(values), up[0]+down[0], up[1]+down[1], up[2]+down[2],
+                     *up, *down)
+            last_logged[date] = values
+        for date in list(last_logged):
+            if date not in totals:
+                del last_logged[date]
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        log.warning("RAFA_MID5M_SHADOW_DAILY unavailable (%s); alerts unchanged",
+                    type(exc).__name__)
+
+
+
 def main():
     log.info("Kalshi BTC15M adaptive alerts and BTC+ETH combos; no automatic trading")
     log.info("RAFA_LOSS_GUARD active for BTC MID_5M and regular BTC+ETH combo")
@@ -5372,7 +5421,13 @@ def main():
     btc_assistant.register_commands()
     _rad24_start()
     previous_mode = None
+    shadow_counts_last = {}
+    shadow_counts_next = 0.0
     while True:
+        wall_now = time.time()
+        if wall_now >= shadow_counts_next:
+            shadow_counts_next = wall_now + 600
+            _log_mid5m_shadow_counts(shadow_counts_last, wall_now)
         mode, local_now = daily_bot_schedule()
         if mode != previous_mode:
             log.info("Daily schedule %s at %s (New York time)",
