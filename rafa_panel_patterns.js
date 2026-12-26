@@ -346,11 +346,85 @@ let combo=null;if(state.BTC&&state.ETH){const b=results.BTC,e=results.ETH;if(b.c
 return {assets:results,combo};
 }
 
+// Exact Scanner B pattern detector from the Kaichi shadow study.
+const scannerBHi=rows=>Math.max(...rows.map(b=>b.high));
+const scannerBLo=rows=>Math.min(...rows.map(b=>b.low));
+const scannerBSum=rows=>rows.reduce((a,b)=>a+b,0);
+const scannerBTouch=(b,l,h,t=0)=>b.low<=h+t&&b.high>=l-t;
+function scannerBPatterns(raw,now){
+ if(!Array.isArray(raw))return null;
+ const minute=60000,bars=raw.filter(b=>b?.time+minute<=now).slice(-36);
+ if(bars.length!==36||bars.some((b,i)=>![b.time,b.open,b.high,b.low,b.close,b.volume].every(Number.isFinite)||b.time%minute||b.low<=0||b.high<Math.max(b.open,b.close)||b.low>Math.min(b.open,b.close)||b.volume<0||(i&&b.time!==bars[i-1].time+minute)))return null;
+ const n=bars.length-1,last=bars[n],closedAt=last.time+minute;
+ if(now-closedAt>55000)return null;
+ const atr=scannerBSum(bars.slice(1,19).map((b,i)=>Math.max(b.high-b.low,Math.abs(b.high-bars[i].close),Math.abs(b.low-bars[i].close))))/18;
+ if(!Number.isFinite(atr)||atr<=0)return null;
+ const up=(b,k=.32)=>b.close-b.open>=k*atr&&(b.close-b.open)>=.42*(b.high-b.low);
+ const down=(b,k=.32)=>b.open-b.close>=k*atr&&(b.open-b.close)>=.42*(b.high-b.low);
+ const pivot=(i,dir)=>i>=2&&i+2<n&&[i-2,i-1,i+1,i+2].every(j=>dir===1?bars[i].high>bars[j].high:bars[i].low<bars[j].low);
+ const flag=(pattern,direction)=>({pattern,direction,closedAt});
+ const results=[];
+ // A three-candle FVG is known only at the close of i+1.
+ for(let i=n-3;i>=n-9;i--){
+   const prior=bars.slice(i-6,i), swing=bars[i], a=bars[i-1], c=bars[i+1], retest=bars.slice(i+2,n);
+   const support=scannerBLo(prior), resistance=scannerBHi(prior);
+   const bearishBos=down(swing,.75)&&swing.close<support-.12*atr;
+   const bullishBos=up(swing,.75)&&swing.close>resistance+.12*atr;
+   if(bearishBos&&a.close>a.open&&a.low>c.high+.08*atr){
+     const high=scannerBHi(bars.slice(i-4,i+1)),low=Math.min(swing.low,c.low),distance=high-low;
+     const f1=low+.618*distance,f2=low+.786*distance;
+     const touchedFib=retest.some(b=>scannerBTouch(b,f1,f2));
+     const touchedFvg=retest.some(b=>scannerBTouch(b,c.high,a.low));
+     if(distance>=1.5*atr&&touchedFib&&touchedFvg&&down(last)&&last.close<Math.min(support,f1,bars[n-1].close)-.10*atr&&scannerBHi(retest)<high+.15*atr)results.push(flag('breaker','DOWN'));
+   }
+   if(bullishBos&&c.low>a.high+.08*atr){
+     for(let sw=i-1;sw>=i-4;sw--){
+       const sweep=bars[sw],equal=[];
+       for(let p=sw-3;p>=sw-12;p--)if(pivot(p,-1))equal.push(p);
+       const found=equal.some((x,j)=>equal.slice(j+1).some(y=>x-y>=3&&Math.abs(bars[x].low-bars[y].low)<=.30*atr&&sweep.low<Math.min(bars[x].low,bars[y].low)-.16*atr&&sweep.close>Math.max(bars[x].low,bars[y].low)&&scannerBLo(bars.slice(y+1,sw))>=Math.min(bars[x].low,bars[y].low)-.15*atr));
+       if(found&&retest.some(b=>scannerBTouch(b,a.high,c.low,.04*atr))&&scannerBLo(retest)>a.high-.35*atr&&up(last)&&last.close>Math.max(c.low,bars[n-1].high)+.08*atr){results.push(flag('sweep','UP'));break;}
+     }
+   }
+   if(bearishBos){
+     const ceiling=scannerBHi(bars.slice(i-12,i-5));
+     // Last rising candle forms the supply zone after the lower high; a test
+     // is not an entry. The next close must clear the rejection candle's low.
+     const reject=bars[n-1];
+     if(a.close>a.open&&a.high<ceiling-.20*atr&&a.high>support+.30*atr&&scannerBTouch(reject,a.open,a.high)&&reject.close<a.open&&reject.high-Math.max(reject.close,reject.open)>=.18*atr&&scannerBHi(retest)<=a.high+.30*atr&&down(last)&&last.close<Math.min(support,reject.low)-.10*atr)results.push(flag('supply','DOWN'));
+   }
+ }
+ if(up(last,.45)){
+   doublePattern: for(let p2=n-6;p2>=n-14;p2--){
+    if(!pivot(p2,-1))continue;
+    for(let p1=p2-4;p1>=Math.max(2,p2-12);p1--){
+     if(!pivot(p1,-1)||Math.abs(bars[p1].low-bars[p2].low)>.35*atr)continue;
+     const floor=Math.min(bars[p1].low,bars[p2].low);
+     if(scannerBLo(bars.slice(p1,p2+1))<floor||scannerBLo(bars.slice(p2+1,n))<floor-.15*atr)continue;
+     const neck=scannerBHi(bars.slice(p1+1,p2));
+     if(neck-floor<1.2*atr||last.close<neck+.15*atr||last.close<bars[n-1].high+.05*atr)continue;
+     const first=bars.findIndex((b,i)=>i>=p2+2&&i<=n-2&&b.close>neck+.10*atr&&up(b,.32));
+     if(first<0)continue;
+     const pull=bars.slice(first+1,n);
+     if(pull.some(b=>b.close<neck-.05*atr)&&scannerBLo(pull)>=neck-(neck-floor)*.45&&bars[n-1].close<=neck+.10*atr){results.push(flag('double','UP'));break doublePattern;}
+    }
+   }
+ }
+ // Deterministic dedup by pattern and no simulated entry on opposing matches.
+ const matches=[...new Map(results.map(r=>[r.pattern,r])).values()];
+ return {matches,closedAt};
+}
+
 /* Standalone adapter. The panelAnalysis implementation above is unchanged. */
 if (require.main === module) {
-  const {data, now} = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+  const {data, now, mode, bars} = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
   if (!Number.isSafeInteger(now) || Math.abs(Date.now()-now)>10000) {
     process.stdout.write(JSON.stringify({assets:{}}));
+  } else if (mode === "eth-breaker") {
+    const scan=scannerBPatterns(bars,now);
+    const matches=scan?.matches ?? [];
+    const onlyDown=matches.length && matches.every(s=>s.direction==="DOWN");
+    const breaker=onlyDown && matches.find(s=>s.pattern==="breaker");
+    process.stdout.write(JSON.stringify(breaker || null));
   } else {
     Date.now=()=>now;
     process.stdout.write(JSON.stringify(panelAnalysis(data)));

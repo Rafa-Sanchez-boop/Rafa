@@ -324,7 +324,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
         q=top(m,side)
         if not q: return
         bid,ask,_,size=q
-        if (s.get("sss_pattern") or s.get("panel_pattern")) and (not 30<=ask<=65 or close-now<90): return reject("Precio fuera de 30–65¢ o quedan menos de 90 segundos")
+        if (s.get("sss_pattern") or s.get("panel_pattern") or s.get("breaker_pattern")) and (not 30<=ask<=65 or close-now<90): return reject("Precio fuera de 30–65¢ o quedan menos de 90 segundos")
         if ask>MAX_ASK: return reject(f"Precio tardío: {ticker} {direction} ask {ask}¢ > máximo {MAX_ASK}¢")
         if ask-bid>MAX_SPREAD: return reject(f"Spread amplio: {ticker} {direction} spread {ask-bid}¢ > máximo {MAX_SPREAD}¢ (bid {bid}¢ / ask {ask}¢)")
         if size<=0: return reject(f"Liquidez insuficiente: {ticker} {direction} sin profundidad al ask")
@@ -332,7 +332,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
     elapsed=time.monotonic()-started
     if elapsed>6: return reject(f"Cotización vencida durante verificación: {elapsed:.1f}s > 6s")
     if now+elapsed-s["issued"]>SIGNAL_MAX_AGE: return reject(f"Señal vencida durante verificación: {now+elapsed-s['issued']:.1f}s > {SIGNAL_MAX_AGE}s")
-    if any(c-now-elapsed<(90 if s.get("panel_pattern") else MIN_ENTRY_SECONDS) for *_,c in quotes): return reject("Cierre demasiado próximo durante verificación")
+    if any(c-now-elapsed<(90 if s.get("panel_pattern") or s.get("breaker_pattern") else MIN_ENTRY_SECONDS) for *_,c in quotes): return reject("Cierre demasiado próximo durante verificación")
     now+=elapsed
     if limit_reached(): return reject(f"Tope de {entry_cap} entradas simuladas hoy · hora Central")
     fingerprint=None
@@ -366,7 +366,8 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
         db.execute("INSERT OR IGNORE INTO paper_similarity_context(group_id,fingerprint,reason) VALUES(?,?,?)",(s["id"],json.dumps(fingerprint),match_note))
     note=f"Ejecución virtual por {money(cost)} / presupuesto efectivo {money(total_budget)} al ask mostrado"
     if total_budget<leg_cap: note+=" (tamaño ajustado al riesgo restante)"
-    decide(db,s,now,"COMPRADA",note+(" · Patrón "+(s.get("sss_pattern") or s["panel_pattern"]) if s.get("sss_pattern") or s.get("panel_pattern") else "")+(" · "+match_note if match_note else ""))
+    label=s.get("sss_pattern") or s.get("panel_pattern") or s.get("breaker_pattern")
+    decide(db,s,now,"COMPRADA",note+(" · Patrón "+label if label else "")+(" · "+match_note if match_note else ""))
     if make_notice: notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
         "\n".join(f"{t.split('-')[0]} {'UP' if side=='yes' else 'DOWN'} · {q} contratos a {money(p)}" for t,side,q,p,f,c in plans)+f"\nCoste estimado: {money(cost)} (comisiones incluidas)\nNo es una orden real.")
 
@@ -380,6 +381,9 @@ def close_position(db,p,price,now,reason,settlement=False):
     total=db.execute("SELECT SUM(net) FROM positions WHERE group_id=?",(group,)).fetchone()[0]
     kind=db.execute("SELECT kind FROM groups WHERE id=?",(group,)).fetchone()[0]
     db.execute("UPDATE groups SET closed=?,net=? WHERE id=? AND closed IS NULL",(now,total,group))
+    if group.startswith("eth-breaker:"):
+        LOG.info("PAPER Breaker ETH DOWN CLOSED %s net_cents=%s",group,total)
+        return
     if group.startswith("panel82:"):
         LOG.info("PAPER Panel 8:2 CLOSED %s net_cents=%s",group,total)
         return
@@ -663,7 +667,7 @@ def sss_spot(asset, now):
         data = r.json()
         if not data.get("error"):
             rows = next((v for k,v in data.get("result",{}).items() if k!="last" and isinstance(v,list)),[])
-            out = [tuple(map(float,(b[0],b[1],b[2],b[3],b[4],b[6]))) for b in rows[-25:] if isinstance(b,list) and len(b)>=7]
+            out = [tuple(map(float,(b[0],b[1],b[2],b[3],b[4],b[6]))) for b in rows[-(40 if asset=="ETH" else 25):] if isinstance(b,list) and len(b)>=7]
     except (requests.RequestException,ValueError,TypeError,AttributeError):
         pass
     SSS_CACHE[asset] = (now,out)
@@ -884,6 +888,36 @@ def pattern82_candidate(ticker,m,now,quote_at,sample,analyze=pattern82_analyze):
     return dict(id="panel82:"+ticker,kind="INDIVIDUAL",issued=now,version=PATTERN82_VERSION,
                 legs=[(ticker,"UP")],close=close,panel_pattern=PATTERN82_LABEL)
 
+BREAKER_LABEL = "Breaker bajista/BOS/FVG/Fibonacci"
+BREAKER_VERSION = "paper-v1-eth-breaker"
+
+def breaker_analyze(spot,now):
+    bars=[dict(time=int(t*1000),open=o,high=h,low=l,close=c,volume=v)
+          for t,o,h,l,c,v in spot]
+    out=subprocess.run(["node",str(Path(__file__).with_name("rafa_panel_patterns.js"))],
+        input=json.dumps({"mode":"eth-breaker","bars":bars,"now":round(now*1000)},allow_nan=False),
+        capture_output=True,text=True,check=True,timeout=1.5)
+    return json.loads(out.stdout)
+
+def breaker_candidate(ticker,m,now,quote_at,spot,analyze=breaker_analyze):
+    if (not ticker.startswith(SERIES[1]+"-") or not m or m.get("ticker")!=ticker
+        or m.get("status") not in ("active","open") or not 0<=now-quote_at<=6):
+        return None
+    opened,close=timestamp(m.get("open_time")),timestamp(m.get("close_time"))
+    if opened is None or close is None or not opened<=now<close or not 899<=close-opened<=910 or close-now<90:
+        return None
+    q=top(m,"no")
+    if not q or not 30<=q[1]<=65 or not 0<=q[1]-q[0]<=MAX_SPREAD or q[3]<=0 or len(spot)<36:
+        return None
+    match=analyze(spot,now)
+    if not isinstance(match,dict) or match.get("pattern")!="breaker" or match.get("direction")!="DOWN":
+        return None
+    issued=match.get("closedAt",0)/1000
+    if not opened<issued<=quote_at or now-issued>55:
+        return None
+    return dict(id="eth-breaker:"+ticker,kind="INDIVIDUAL",issued=issued,version=BREAKER_VERSION,
+                legs=[(ticker,"DOWN")],close=close,breaker_pattern=BREAKER_LABEL)
+
 def sss_main_scan(db, src, now, btc_shadow=None):
     for asset,series in zip(("BTC","ETH"),SERIES):
         ticker,points=sss_input(src,series,now)
@@ -894,6 +928,7 @@ def sss_main_scan(db, src, now, btc_shadow=None):
             yield asset,"Contrato ya operado"
             continue
         spot=sss_spot(asset,time.time())
+        quote_started=time.time()
         m=market(ticker)
         asof=time.time()
         candidates,reason=sss_candidates(ticker,points,spot,m,asof)
@@ -942,6 +977,19 @@ def sss_main_scan(db, src, now, btc_shadow=None):
                         continue
             except (sqlite3.Error, subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError):
                 LOG.warning("PAPER Panel 8:2: evaluación no disponible, S1/S2/S3 intactos")
+        if asset=="ETH" and not db.execute("SELECT 1 FROM positions p JOIN groups g ON g.id=p.group_id WHERE p.ticker=? AND g.kind='INDIVIDUAL'",(ticker,)).fetchone():
+            try:
+                t=time.time()
+                sig=breaker_candidate(ticker,m,t,asof,spot) if 0<=t-quote_started<=6 else None
+                if sig and time.time()-quote_started<=6:
+                    with db:
+                        enter(db,sig,time.time(),get_market=lambda k:m if k==ticker else None,make_notice=False)
+                    if db.execute("SELECT 1 FROM groups WHERE id=?",(sig["id"],)).fetchone():
+                        LOG.info("PAPER Breaker ETH DOWN COMPRA SIMULADA %s",ticker)
+                        yield asset,"Compra simulada · "+BREAKER_LABEL
+                        continue
+            except (sqlite3.Error,subprocess.SubprocessError,OSError,ValueError,TypeError,KeyError):
+                LOG.warning("PAPER Breaker ETH DOWN: evaluación no disponible, S1/S2/S3 intactos")
         yield asset," · ".join(guarded)+" · sin nueva entrada" if guarded else reason
 
 def main():
@@ -949,13 +997,13 @@ def main():
     db=init()
     import threading
     threading.Thread(target=pattern82_refresh,name="rafa-paper-panel82-kraken",daemon=True).start()
-    LOG.info("RAFA AUTO KALSHI PAPER active · %s · S1/S2/S3 + Patrón 8:2 en simulación · sin órdenes reales",VERSION)
+    LOG.info("RAFA AUTO KALSHI PAPER active · %s · S1/S2/S3 + Patrón 8:2 + Breaker ETH DOWN en simulación · sin órdenes reales",VERSION)
     last_report=0
     last_old_review=0
     old_db=None
     btc_shadow=None
     last_btc_shadow=0
-    LOG.info("PAPER BTC repeat gate active · solo patrón ganador repetido · S1/S2/S3 · 12 / 3 días · ETH sin cambios")
+    LOG.info("PAPER BTC repeat gate active · solo patrón ganador repetido · S1/S2/S3 · 12 / 3 días · solo BTC")
     if SUPERVISOR_ENABLED:
         import threading
         threading.Thread(target=supervisor_run,name="rafa-experimental-supervisor",daemon=True).start()
