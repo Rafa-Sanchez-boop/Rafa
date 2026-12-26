@@ -1,5 +1,6 @@
 """Paper-only execution of Rafa's persisted, emitted predictions. No order API or API credentials."""
 from __future__ import annotations
+import subprocess
 import logging, os, sqlite3, time, json, math
 from decimal import Decimal, ROUND_UP
 from datetime import datetime, timedelta, timezone
@@ -323,7 +324,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
         q=top(m,side)
         if not q: return
         bid,ask,_,size=q
-        if s.get("sss_pattern") and (not 30<=ask<=65 or close-now<90): return reject("S1/S2/S3: precio fuera de 30–65¢ o quedan menos de 90 segundos")
+        if (s.get("sss_pattern") or s.get("panel_pattern")) and (not 30<=ask<=65 or close-now<90): return reject("Precio fuera de 30–65¢ o quedan menos de 90 segundos")
         if ask>MAX_ASK: return reject(f"Precio tardío: {ticker} {direction} ask {ask}¢ > máximo {MAX_ASK}¢")
         if ask-bid>MAX_SPREAD: return reject(f"Spread amplio: {ticker} {direction} spread {ask-bid}¢ > máximo {MAX_SPREAD}¢ (bid {bid}¢ / ask {ask}¢)")
         if size<=0: return reject(f"Liquidez insuficiente: {ticker} {direction} sin profundidad al ask")
@@ -331,7 +332,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
     elapsed=time.monotonic()-started
     if elapsed>6: return reject(f"Cotización vencida durante verificación: {elapsed:.1f}s > 6s")
     if now+elapsed-s["issued"]>SIGNAL_MAX_AGE: return reject(f"Señal vencida durante verificación: {now+elapsed-s['issued']:.1f}s > {SIGNAL_MAX_AGE}s")
-    if any(c-now-elapsed<MIN_ENTRY_SECONDS for *_,c in quotes): return reject("Cierre demasiado próximo durante verificación")
+    if any(c-now-elapsed<(90 if s.get("panel_pattern") else MIN_ENTRY_SECONDS) for *_,c in quotes): return reject("Cierre demasiado próximo durante verificación")
     now+=elapsed
     if limit_reached(): return reject(f"Tope de {entry_cap} entradas simuladas hoy · hora Central")
     fingerprint=None
@@ -365,7 +366,7 @@ def enter(db,s,now,get_market=market,*,leg_cap=LEG_BUDGET,max_exposure=MAX_EXPOS
         db.execute("INSERT OR IGNORE INTO paper_similarity_context(group_id,fingerprint,reason) VALUES(?,?,?)",(s["id"],json.dumps(fingerprint),match_note))
     note=f"Ejecución virtual por {money(cost)} / presupuesto efectivo {money(total_budget)} al ask mostrado"
     if total_budget<leg_cap: note+=" (tamaño ajustado al riesgo restante)"
-    decide(db,s,now,"COMPRADA",note+(" · Patrón "+s["sss_pattern"] if s.get("sss_pattern") else "")+(" · "+match_note if match_note else ""))
+    decide(db,s,now,"COMPRADA",note+(" · Patrón "+(s.get("sss_pattern") or s["panel_pattern"]) if s.get("sss_pattern") or s.get("panel_pattern") else "")+(" · "+match_note if match_note else ""))
     if make_notice: notice(db,"entry:"+s["id"],"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCOMPRA "+s["kind"]+"\n"+
         "\n".join(f"{t.split('-')[0]} {'UP' if side=='yes' else 'DOWN'} · {q} contratos a {money(p)}" for t,side,q,p,f,c in plans)+f"\nCoste estimado: {money(cost)} (comisiones incluidas)\nNo es una orden real.")
 
@@ -379,6 +380,9 @@ def close_position(db,p,price,now,reason,settlement=False):
     total=db.execute("SELECT SUM(net) FROM positions WHERE group_id=?",(group,)).fetchone()[0]
     kind=db.execute("SELECT kind FROM groups WHERE id=?",(group,)).fetchone()[0]
     db.execute("UPDATE groups SET closed=?,net=? WHERE id=? AND closed IS NULL",(now,total,group))
+    if group.startswith("panel82:"):
+        LOG.info("PAPER Panel 8:2 CLOSED %s net_cents=%s",group,total)
+        return
     n,w,agg,cash,reserved=stats(db,kind)
     legs=db.execute("SELECT ticker,side,entry,exit,net,reason FROM positions WHERE group_id=?",(group,)).fetchall()
     notice(db,"close:"+group,"🤖 RAFA AUTO KALSHI · SIMULACIÓN\nCIERRE "+kind+"\n"+
@@ -807,6 +811,79 @@ def btc_repeat_verdict(main, shadow, signal, now):
         return False,label()+" · no repite ganancia neta con 2¢ extra por contrato"
     return True,label()+" · repetición validada después de costos"
 
+PATTERN82_LABEL = "Nuevo rebote + Impulso temprano + Giro visual confirmado"
+PATTERN82_VERSION = "paper-v1.0-panel-82"
+PATTERN82_MAX_AGE = 15
+PATTERN82_SAMPLE = None
+
+def pattern82_kraken_rows(session, route, **params):
+    r = session.get("https://api.kraken.com/0/public/"+route,
+                    params={"pair":"XBTUSD", **params}, timeout=(2,3))
+    r.raise_for_status()
+    data = r.json()
+    if data.get("error"):
+        raise ValueError("Kraken returned no usable snapshot")
+    results = data["result"]
+    return next(v for key,v in results.items() if key!="last")
+
+def pattern82_read_spot(candles,trades,now):
+    bars=[dict(time=int(x[0])*1000,open=float(x[1]),high=float(x[2]),low=float(x[3]),
+               close=float(x[4]),volume=float(x[6])) for x in candles[-90:]]
+    qty={"b":0.0,"s":0.0}; usd={"b":0.0,"s":0.0}; count=0; last=None
+    for x in trades:
+        px,vol,t=map(float,x[:3]); side=x[3]
+        if side not in qty or not all(map(math.isfinite,(px,vol,t))) or not now-30<=t<=now+2 or px<=0 or vol<=0:
+            continue
+        qty[side]+=vol; usd[side]+=px*vol; count+=1
+        if last is None or t>=last[0]:
+            last=(t,px)
+    if last is None or last[0]<now-PATTERN82_MAX_AGE or count<5:
+        return None
+    return dict(snapshot=now,spot_event=last[0],price=last[1],signalCandles=bars,
+        tradeFlow=dict(fresh=True,trade_count=count,buy_usd=usd["b"],sell_usd=usd["s"],
+        buy_share=usd["b"]/(usd["b"]+usd["s"]),total_qty=sum(qty.values())))
+
+def pattern82_refresh():
+    # Dedicated read-only public-data thread, independent from S1/S2/S3.
+    global PATTERN82_SAMPLE
+    with requests.Session() as session:
+        while True:
+            try:
+                candles=pattern82_kraken_rows(session,"OHLC",interval=1)
+                trades=pattern82_kraken_rows(session,"Trades")
+                PATTERN82_SAMPLE=(time.time(),candles,trades)
+            except (requests.RequestException, ValueError, TypeError, KeyError, IndexError, StopIteration):
+                PATTERN82_SAMPLE=None
+            time.sleep(8)
+
+def pattern82_analyze(data,now):
+    out=subprocess.run(["node",str(Path(__file__).with_name("rafa_panel_patterns.js"))],
+                       input=json.dumps({"data":{"BTC":data},"now":round(now*1000)},allow_nan=False),
+                       capture_output=True,text=True,check=True,timeout=1.5)
+    return json.loads(out.stdout)
+
+def pattern82_candidate(ticker,m,now,quote_at,sample,analyze=pattern82_analyze):
+    if not m or m.get("ticker")!=ticker or not ticker.startswith(SERIES[0]+"-") or not sample:
+        return None
+    close,opened=timestamp(m.get("close_time")),timestamp(m.get("open_time"))
+    q=top(m,"yes")
+    if (not q or not opened or not close or abs(close-opened-900)>60 or not opened<=now<close
+        or close-now<90 or m.get("status") not in ("active","open")
+        or not 0<=now-quote_at<=6 or not 0<=now-sample["snapshot"]<=PATTERN82_MAX_AGE
+        or not -2<=now-sample["spot_event"]<=PATTERN82_MAX_AGE):
+        return None
+    bid,ask,_,size=q
+    if not 30<=ask<=65 or ask-bid>MAX_SPREAD or size<=0:
+        return None
+    result=analyze({**sample,"market":m,"marketUpdatedAt":
+                    datetime.fromtimestamp(quote_at,timezone.utc).isoformat()},now)
+    chosen=result.get("assets",{}).get("BTC",{}).get("chosen") or {}
+    if (chosen.get("reason")!=PATTERN82_LABEL or chosen.get("dir")!="UP"
+        or chosen.get("ticker")!=ticker or abs((chosen.get("close") or 0)/1000-close)>1):
+        return None
+    return dict(id="panel82:"+ticker,kind="INDIVIDUAL",issued=now,version=PATTERN82_VERSION,
+                legs=[(ticker,"UP")],close=close,panel_pattern=PATTERN82_LABEL)
+
 def sss_main_scan(db, src, now, btc_shadow=None):
     for asset,series in zip(("BTC","ETH"),SERIES):
         ticker,points=sss_input(src,series,now)
@@ -850,12 +927,29 @@ def sss_main_scan(db, src, now, btc_shadow=None):
                 LOG.info("PAPER SSS COMPRA SIMULADA %s %s %s",asset,sig["sss_pattern"],ticker)
                 guarded=[]
                 break
+        if asset=="BTC" and not db.execute("SELECT 1 FROM positions p JOIN groups g ON p.group_id=g.id WHERE p.ticker=? AND g.kind='INDIVIDUAL'",(ticker,)).fetchone():
+            try:
+                this_scan=time.time()
+                cache=PATTERN82_SAMPLE
+                sample=pattern82_read_spot(cache[1],cache[2],this_scan) if cache and 0<=this_scan-cache[0]<=PATTERN82_MAX_AGE else None
+                sig=pattern82_candidate(ticker,m,this_scan,asof,sample)
+                if sig and time.time()-asof<=6:
+                    with db:
+                        enter(db,sig,time.time(),get_market=lambda t:m if t==ticker else None,make_notice=False)
+                    if db.execute("SELECT 1 FROM groups WHERE id=?",(sig["id"],)).fetchone():
+                        LOG.info("PAPER Panel 8:2 COMPRA SIMULADA %s · %s",ticker,PATTERN82_LABEL)
+                        yield asset,"Compra simulada · "+PATTERN82_LABEL
+                        continue
+            except (sqlite3.Error, subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError):
+                LOG.warning("PAPER Panel 8:2: evaluación no disponible, S1/S2/S3 intactos")
         yield asset," · ".join(guarded)+" · sin nueva entrada" if guarded else reason
 
 def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
     db=init()
-    LOG.info("RAFA AUTO KALSHI PAPER active · %s · solo S1/S2/S3 · sin tope por número de entradas · sin órdenes reales",VERSION)
+    import threading
+    threading.Thread(target=pattern82_refresh,name="rafa-paper-panel82-kraken",daemon=True).start()
+    LOG.info("RAFA AUTO KALSHI PAPER active · %s · S1/S2/S3 + Patrón 8:2 en simulación · sin órdenes reales",VERSION)
     last_report=0
     last_old_review=0
     old_db=None
