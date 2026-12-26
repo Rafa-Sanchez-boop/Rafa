@@ -5365,6 +5365,41 @@ def telegram_test_once():
         log.error("Telegram diagnostic: test message failed or was not accepted")
 
 
+
+def _mid5m_weekly_hourly(read_db, local_now):
+    """Private aggregates for seven completed Alabama dates; sent wins dedup priority."""
+    midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = midnight - timedelta(days=7)
+    lo, hi = start.timestamp(), midnight.timestamp()
+    sql = """
+        SELECT a.sent_at, upper(a.direction), lower(r.result), 'sent'
+        FROM kalshi_only_alerts a
+        LEFT JOIN kalshi_only_results r ON r.ticker=a.ticker
+        WHERE a.phase='MID_5M' AND a.direction IN ('UP','DOWN') AND a.sent_at>=? AND a.sent_at<?
+        UNION ALL
+        SELECT s.issued, upper(s.btc_direction), lower(r.result), 'shadow'
+        FROM rafa_tg_win_observations_v1 s
+        LEFT JOIN kalshi_only_results r ON r.ticker=s.btc_ticker
+        WHERE s.family='MID_5M' AND s.btc_direction IN ('UP','DOWN') AND s.issued>=? AND s.issued<?
+          AND NOT EXISTS(SELECT 1 FROM kalshi_only_alerts a
+             WHERE a.ticker=s.btc_ticker AND a.phase='MID_5M' AND a.direction IN ('UP','DOWN'))
+    """
+    buckets = {hour: {"sent": [0, 0, 0], "shadow": [0, 0, 0], "dates": set()}
+               for hour in range(24)}
+    central = ZoneInfo("America/Chicago")
+    for issued, direction, result, source in read_db.execute(sql, (lo, hi, lo, hi)):
+        local = datetime.fromtimestamp(issued, central)
+        b = buckets[local.hour]
+        if result in ("yes", "no"):
+            b["dates"].add(local.date())
+        i = (2 if result not in ("yes", "no") else
+             0 if direction == ("UP" if result == "yes" else "DOWN") else 1)
+        b[source][i] += 1
+    return start.date().isoformat(), (midnight-timedelta(days=1)).date().isoformat(), [
+        (hour, *b["sent"], *b["shadow"], len(b["dates"])) for hour, b in buckets.items()
+    ]
+
+
 def _log_mid5m_shadow_counts(last_logged, now):
     """Private, read-only daily sums. Never logs tickers or changes a signal."""
     try:
@@ -5383,6 +5418,16 @@ def _log_mid5m_shadow_counts(last_logged, now):
                 WHERE s.family='MID_5M' AND s.issued>=? AND s.issued<?
                 ORDER BY s.issued
             """, (first_day.timestamp(), tomorrow.timestamp())).fetchall()
+            try:
+                report_from, report_to, by_hour = _mid5m_weekly_hourly(read_db, local_now)
+                hour_signature = (report_from, report_to, by_hour)
+                if last_logged.get("@hourly") != hour_signature:
+                    log.info("RAFA_MID5M_SHADOW_HOURLY from_ct=%s to_ct=%s rows=%s",
+                             report_from, report_to, json.dumps(by_hour, separators=(",", ":")))
+                    last_logged["@hourly"] = hour_signature
+            except (sqlite3.Error, ValueError, OSError, TypeError) as exc:
+                log.warning("RAFA_MID5M_SHADOW_HOURLY unavailable (%s); daily counts and alerts unchanged",
+                            type(exc).__name__)
         totals = {}
         for issued, direction, official in rows:
             date = datetime.fromtimestamp(issued, ZoneInfo("America/Chicago")).date().isoformat()
@@ -5405,7 +5450,7 @@ def _log_mid5m_shadow_counts(last_logged, now):
                      *up, *down)
             last_logged[date] = values
         for date in list(last_logged):
-            if date not in totals:
+            if date != "@hourly" and date not in totals:
                 del last_logged[date]
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         log.warning("RAFA_MID5M_SHADOW_DAILY unavailable (%s); alerts unchanged",
