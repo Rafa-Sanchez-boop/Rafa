@@ -764,7 +764,7 @@ def _rad24_l2_worker(key, auth):
     heartbeat=0.0
     while True:
         now=time.time()
-        pace=4.0 if now%900<335 else 16.0
+        pace=4.0
         if now-last_send>=pace:
             last_send=now
             try:
