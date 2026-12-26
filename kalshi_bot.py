@@ -625,8 +625,9 @@ class _RadarSocketTape:
             self.events.append((t,p,v,b,trade_id))
             self.last=t
             self.status="live"
-            if len(self.rows)>64:
-                floor=self.current-60*60
+            keep=100 if self.source=="KR" else 60
+            if len(self.rows)>keep+4:
+                floor=self.current-keep*60
                 self.rows={k:x for k,x in self.rows.items() if k>=floor}
                 self.bad={k for k in self.bad if k>=floor}
 
@@ -665,12 +666,28 @@ class _RadarSocketTape:
                 momentum=visible[-1][1]-visible[0][1] if self.source=="K" else 100*(visible[-1][1]/visible[0][1]-1)
                 gate=2 if self.source=="K" else .012
                 direct="UP" if imbalance>.28 and momentum>gate else "DOWN" if imbalance<-.28 and momentum< -gate else "NEUTRAL"
-            return {"at":last if fresh else None,"bars":buckets[-42:],"flow":direct,
-                    "price":ev[-1][1] if ev and fresh else None}
+            frame={"at":last if fresh else None,"bars":buckets[-(90 if self.source=="KR" else 42):],
+                   "flow":direct,"price":ev[-1][1] if ev and fresh else None}
+            if self.source=="KR":
+                minute=int(now//60)*60
+                forming=self.rows.get(minute)
+                frame["forming"]=list(forming) if fresh and forming and minute not in self.bad and int(last//60)*60==minute else None
+                frame["panelFlow"]=None
+                if fresh and ev and ev[0][0]<=now-30:
+                    taken={x[-1]:x for x in ev if now-30<=x[0]<=now and x[3] in (-1,1)}
+                    bu=sum(x[1]*x[2] for x in taken.values() if x[3]==1)
+                    su=sum(x[1]*x[2] for x in taken.values() if x[3]==-1)
+                    bq=sum(x[2] for x in taken.values() if x[3]==1)
+                    sq=sum(x[2] for x in taken.values() if x[3]==-1)
+                    frame["panelFlow"]={"fresh":True,"source":"websocket","window_seconds":30,
+                      "trade_count":len(taken),"buy_usd":bu,"sell_usd":su,"total_usd":bu+su,
+                      "buy_qty":bq,"sell_qty":sq,"total_qty":bq+sq,
+                      "buy_share":bu/(bu+su) if bu+su>0 else None,"sampledAt":int(now*1000)}
+            return frame
 
     def history(self, now):
         with self.lock:
-            return [x for k,x in sorted(self.rows.items()) if k not in self.bad and k+60<=now-1][-42:]
+            return [x for k,x in sorted(self.rows.items()) if k not in self.bad and k+60<=now-1][-(90 if self.source=="KR" else 42):]
 
 
 def _rad24_kalshi_trades(live):
