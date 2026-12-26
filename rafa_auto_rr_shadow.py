@@ -43,11 +43,13 @@ def init(path=DB, start=None):
 def net_at(qty,entry,price,official=False):
     return qty*(price-entry)-fee(qty,entry)-(0 if official else fee(qty,price))
 
-def step(db, paper, now, get_market=market, clock=None):
+ALLOW_NEW_OBSERVATIONS = False  # Paused by owner; preserve all paired and pending records.
+
+def step(db, paper, now, get_market=market, clock=None, allow_new=True):
     tick=(lambda: now) if clock is None else clock
     begin=db.execute("SELECT v FROM meta WHERE k='start'").fetchone()[0]
     recent=paper.execute("""SELECT g.id AS ident,p.* FROM groups g JOIN positions p ON g.id=p.group_id
-        WHERE g.kind='INDIVIDUAL' AND g.opened>=? AND g.opened<=? ORDER BY g.opened""",(max(begin,now-180),now)).fetchall()
+        WHERE g.kind='INDIVIDUAL' AND g.opened>=? AND g.opened<=? ORDER BY g.opened""",(max(begin,now-180),now)).fetchall() if allow_new else []
     with db:
         for r in recent:
             if db.execute("SELECT 1 FROM pairs WHERE id=?",(r["ident"],)).fetchone(): continue
@@ -101,16 +103,17 @@ def summary(path=DB):
           COALESCE(SUM(net),0),COALESCE(SUM(base_net),0) FROM pairs WHERE status='CLOSED' AND base_net IS NOT NULL""").fetchone()
         recent=[dict(x) for x in d.execute("""SELECT ticker,side,opened,entry,qty,risk,stop,target,closed,net,base_net,status,reason
           FROM pairs ORDER BY opened DESC LIMIT 6""")]
-    return {"version":"rr-2r-v1","risk_cap":CAP,"start":meta["start"],"updated":meta.get("updated"),"observed":sum(counts.values()),
+    return {"version":"rr-2r-v1","paused":not ALLOW_NEW_OBSERVATIONS,"risk_cap":CAP,"start":meta["start"],"updated":meta.get("updated"),"observed":sum(counts.values()),
             "open":counts.get("OPEN",0),"omitted":counts.get("SKIP",0),"gaps":counts.get("GAP",0),
             "awaiting_pair":counts.get("CLOSED",0)-n,"paired":n,"wins":w,"base_wins":bw,"net":net,"base_net":base,"recent":recent}
 
 def run():
     try:
         with closing(init()) as d:
+            LOG.info("RAFA_KAICHI_RR_SHADOW paused=%s; history and existing settlements preserved",not ALLOW_NEW_OBSERVATIONS)
             while True:
                 try:
-                    with closing(source_open(DEST)) as paper: step(d,paper,time.time(),clock=time.time)
+                    with closing(source_open(DEST)) as paper: step(d,paper,time.time(),clock=time.time,allow_new=ALLOW_NEW_OBSERVATIONS)
                 except Exception:
                     LOG.exception("Independent shadow cycle unavailable")
                 time.sleep(5)
