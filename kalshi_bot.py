@@ -5428,11 +5428,14 @@ def _tg_radar_tick(shadow, session, ticker, seen, expires, kraken_bars):
     message=(f"🔬 RADAR BTC 15m · Predicción experimental {side}\n"
              f"{count}/{n} fuentes de acuerdo ({count/n:.0%}); UP {up}, DOWN {down}, neutras {n-up-down}.\n"
              + " · ".join(f"{name} {vote or 'sin datos'}" for name,vote in votes.items())+
+             f"\nKalshi al aviso (punto medio): UP {mid:.1%} · DOWN {1-mid:.1%}."
+             f"\nPrecio de compra {side}: {candidate_price*100:.1f}¢."
              f"\nContrato: {ticker}.\nAcuerdo entre lecturas, no probabilidad de ganar. Sin órdenes.")
     ok=notify(message,broadcast=False)
     shadow.execute("UPDATE radar_predictions SET delivered=? WHERE ticker=?",(int(ok),ticker))
     shadow.commit()
-    log.info("RAFA_TELEGRAM_RADAR prediction %s %s %s/%s private_sent=%s",ticker,side,count,n,ok)
+    log.info("RAFA_TELEGRAM_RADAR prediction %s %s %s/%s private_sent=%s up_mid=%.4f down_mid=%.4f side_ask=%.4f",
+             ticker,side,count,n,ok,mid,1-mid,candidate_price)
 
 
 def _flow_shadow_worker(jobs):
