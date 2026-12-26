@@ -581,6 +581,141 @@ def _rad24_enqueue(msg, telegram_id):
     except Exception:
         log.warning("RAFA_RADAR24 mirror queue unavailable; Telegram unchanged")
 
+class _RadarSocketTape:
+    def __init__(self, source, prior=()):
+        from collections import deque
+        from threading import RLock
+        self.source=source
+        self.lock=RLock()
+        self.rows={int(x[0]):list(x) for x in prior if isinstance(x,list) and len(x)==6}
+        self.events=deque(maxlen=5000)
+        self.quote_minutes={}
+        self.current=math.floor(time.time()/60)*60
+        self.bad={self.current}
+        self.last=0
+        self.last_id=None
+        self.status="warming"
+
+    def accept(self, t,p,v,b,trade_id):
+        if not all(math.isfinite(x) for x in (t,p,v)) or not (p>0 and v>0 and abs(time.time()-t)<12):
+            return
+        start=int(t//60)*60
+        if start<self.current-60:
+            return
+        with self.lock:
+            if isinstance(trade_id,int) and self.source=="CB":
+                if self.last_id is not None and trade_id<=self.last_id:
+                    return
+                if self.last_id is not None and trade_id!=self.last_id+1:
+                    self.bad.update((self.current,start))
+                    self.events.clear()
+                self.last_id=trade_id
+            if trade_id is None:
+                return
+            if self.events and t<self.events[-1][0]:
+                self.bad.add(start)
+                return
+            if self.events and trade_id==self.events[-1][-1]:
+                return
+            if start>self.current+60:
+                self.bad.add(start)
+            self.current=max(start,self.current)
+            old=self.rows.get(start)
+            self.rows[start]=[start,p,p,p,p,v] if old is None else [start,old[1],max(old[2],p),min(old[3],p),p,old[5]+v]
+            self.events.append((t,p,v,b,trade_id))
+            self.last=t
+            self.status="live"
+            if len(self.rows)>64:
+                floor=self.current-60*60
+                self.rows={k:x for k,x in self.rows.items() if k>=floor}
+                self.bad={k for k in self.bad if k>=floor}
+
+    def quote(self, book):
+        if not book:
+            return
+        t=book["at"]
+        boundary=int(t//60)*60
+        with self.lock:
+            q=self.quote_minutes.setdefault(boundary,[t,t,0,0.0])
+            if q[2] and t<=q[1]:
+                return
+            q[1]=t
+            q[2]+=1
+            q[3]=50*(book["bid"]+book["ask"])
+            self.quote_minutes={k:v for k,v in self.quote_minutes.items() if k>=boundary-1000}
+
+    def frame(self, now):
+        with self.lock:
+            fresh=0<=now-self.last<=12
+            last=self.last
+            buckets=[x for k,x in sorted(self.rows.items()) if k not in self.bad and k+60<=now-1]
+            if self.source=="K":
+                bars=[]
+                for x in buckets:
+                    q=self.quote_minutes.get(x[0])
+                    if q and q[1]-q[0]>=42 and q[1]>=x[0]+51 and q[2]>=7:
+                        bars.append([x[0]+60,q[3],x[1],x[3],x[2],x[5]])
+                buckets=bars
+            ev=list(self.events)
+            span={"CB":15,"KR":50,"K":15}[self.source]
+            visible=[x for x in ev if now-span<=x[0]<=now and x[3]]
+            direct=None
+            if fresh and visible and (visible[-1][0]-visible[0][0]>=12 and len(visible)>=8):
+                imbalance=sum(x[2]*x[3] for x in visible)/sum(x[2] for x in visible)
+                momentum=visible[-1][1]-visible[0][1] if self.source=="K" else 100*(visible[-1][1]/visible[0][1]-1)
+                gate=2 if self.source=="K" else .012
+                direct="UP" if imbalance>.28 and momentum>gate else "DOWN" if imbalance<-.28 and momentum< -gate else "NEUTRAL"
+            return {"at":last if fresh else None,"bars":buckets[-42:],"flow":direct,
+                    "price":ev[-1][1] if ev and fresh else None}
+
+    def history(self, now):
+        with self.lock:
+            return [x for k,x in sorted(self.rows.items()) if k not in self.bad and k+60<=now-1][-42:]
+
+
+def _rad24_kalshi_trades(live):
+    import websocket
+    while True:
+        sock=None
+        try:
+            with market_feed.lock:
+                tickers=[x for x in market_feed.tickers if x.startswith("KXBTC15M-")]
+            if not tickers:
+                time.sleep(1)
+                continue
+            target=sorted(tickers)[-1]
+            tape=_RadarSocketTape("K")
+            live["K_TAPE"]=(target,tape)
+            sock=websocket.create_connection("wss://external-api-ws.kalshi.com/trade-api/ws/v2",
+                                              header=market_feed._headers(),timeout=7)
+            sock.send(json.dumps({"id":1,"cmd":"subscribe","params":{"channels":["trade"],"market_ticker":target}}))
+            while True:
+                with market_feed.lock:
+                    if target not in market_feed.tickers:
+                        break
+                msg=json.loads(sock.recv())
+                if msg.get("type")=="error":
+                    raise ValueError("Kalshi trade channel rejected")
+                if msg.get("type")!="trade":
+                    continue
+                x=msg.get("msg",{})
+                if x.get("market_ticker")!=target:
+                    continue
+                p=float(x.get("yes_price_dollars",0))*100
+                quantity=float(x.get("count_fp",0))
+                t=float(x["ts_ms"])/1000 if x.get("ts_ms") else float(x.get("ts",0))
+                side=x.get("taker_side") or x.get("taker_outcome_side")
+                tape.accept(t,p,quantity,1 if side=="yes" else -1 if side=="no" else 0,x.get("trade_id"))
+        except Exception as exc:
+            log.warning("RAFA_RADAR_ALL_WS Kalshi trades reconnect %s",type(exc).__name__)
+        finally:
+            live.pop("K_TAPE",None)
+            if sock is not None:
+                try:sock.close(timeout=1)
+                except Exception:pass
+        time.sleep(1)
+
+
 class _RadarL2Book:
     """Public BTC/USD L2, independent of order routing and Telegram."""
     def __init__(self, venue, depth=10):
@@ -592,6 +727,7 @@ class _RadarL2Book:
         self.trade = None
         self.ready = False
         self.last_sample = 0.0
+        self.tape = None
 
     @staticmethod
     def _clock(value):
@@ -626,6 +762,12 @@ class _RadarL2Book:
                 raise ValueError("Coinbase book subscription failed")
             if msg.get("product_id")!="BTC-USD":
                 return
+            if kind=="match" and self.tape:
+                timestamp=self._clock(msg.get("time"))
+                side=msg.get("side")
+                if timestamp is not None and side in ("sell","buy"):
+                    self.tape.accept(timestamp,float(msg["price"]),float(msg["size"]),1 if side=="sell" else -1,msg.get("trade_id"))
+                return
             if kind=="snapshot":
                 self.bids.clear()
                 self.asks.clear()
@@ -654,6 +796,9 @@ class _RadarL2Book:
                     if row.get("symbol")=="BTC/USD" and stamp and p>0 and received-8<=stamp<=received+1:
                         if not self.trade or stamp>=self.trade["at"]:
                             self.trade=dict(at=stamp,price=p)
+                        if self.tape and msg.get("type")=="update":
+                            side=row.get("side")
+                            self.tape.accept(stamp,p,float(row.get("qty",0)),1 if side=="buy" else -1 if side=="sell" else 0,row.get("trade_id"))
                 return
             if msg.get("channel")!="book" or not msg.get("data"):
                 return
@@ -827,11 +972,21 @@ def _rad24_l2_worker(key, auth):
     import threading
     live={}
     extra={}
+    old={}
+    last_save=0.0
+    path=os.path.join(os.path.dirname(DB_PATH) or ".", "rafa_radar_ws_bars.sqlite3")
+    try:
+        with sqlite3.connect(path,timeout=1) as cache:
+            cache.execute("CREATE TABLE IF NOT EXISTS bars(venue TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            old={k:json.loads(v) for k,v in cache.execute("SELECT venue,payload FROM bars WHERE venue IN ('CB','KR')")}
+    except (sqlite3.Error,ValueError):
+        pass
+    threading.Thread(target=_rad24_kalshi_trades,args=(live,),daemon=True,name="rafa-kalshi-trades").start()
     for venue in ("BF","BRTI"):
         threading.Thread(target=_rad24_extra_source,args=(venue,extra),daemon=True,name="rafa-source-"+venue).start()
     endpoints={
         "CB":("wss://ws-feed.exchange.coinbase.com",
-              [{"type":"subscribe","product_ids":["BTC-USD"],"channels":["level2_batch"]}]),
+              [{"type":"subscribe","product_ids":["BTC-USD"],"channels":["level2_batch","matches"]}]),
         "KR":("wss://ws.kraken.com/v2",
               [{"method":"subscribe","params":{"channel":"book","symbol":["BTC/USD"],"depth":10}},
                {"method":"subscribe","params":{"channel":"trade","symbol":["BTC/USD"],"snapshot":False}}])
@@ -843,6 +998,7 @@ def _rad24_l2_worker(key, auth):
         while True:
             socket=None
             state=_RadarL2Book(venue)
+            state.tape=_RadarSocketTape(venue,old.get(venue,[]))
             live[venue]=state
             try:
                 url,subscriptions=endpoints[venue]
@@ -862,6 +1018,8 @@ def _rad24_l2_worker(key, auth):
                     if state.last_sample and time.time()-state.last_sample>20:
                         raise ValueError("public book stale")
             except Exception as exc:
+                if state.tape:
+                    old[venue]=state.tape.history(time.time())
                 live[venue]=None
                 if time.time()-last_notice>=60:
                     log.warning("RAFA_RADAR_L2 reconnect venue=%s kind=%s",venue,type(exc).__name__)
@@ -886,12 +1044,35 @@ def _rad24_l2_worker(key, auth):
             last_send=now
             try:
                 k,c=live.get("KR"),live.get("CB")
+                raw_k=_rad24_same_kalshi_book(now)
+                contract=live.get("K_TAPE")
+                if raw_k and contract and raw_k["ticker"]==contract[0]:
+                    contract[1].quote(raw_k)
+                live_motors={
+                    "CB":c.tape.frame(now) if c and c.tape else None,
+                    "KR":k.tape.frame(now) if k and k.tape else None,
+                    "K":dict(**contract[1].frame(now),ticker=contract[0]) if contract else None,
+                }
                 frame={"KR":k.quote if k else None,"CB":c.quote if c else None,"trade":k.trade if k else None,
-                       "BF":extra.get("BF"),"BRTI":extra.get("BRTI"),"K":_rad24_same_kalshi_book(now)}
+                       "BF":extra.get("BF"),"BRTI":extra.get("BRTI"),"K":raw_k,"motors":live_motors}
+                if now-last_save>=65:
+                    last_save=now
+                    try:
+                        with sqlite3.connect(path,timeout=1) as cache:
+                            for name,state in (("CB",c),("KR",k)):
+                                if state and state.tape:
+                                    cache.execute("INSERT OR REPLACE INTO bars VALUES (?,?)",
+                                                  (name,json.dumps(state.tape.history(now),separators=(",",":"))))
+                    except sqlite3.Error:
+                        pass
                 response=session.post(_RAD24_ORIGIN+"/api/lead-l2",json=frame,headers=headers,
                                       timeout=5,allow_redirects=False)
                 report=response.json().get("books",{}) if response.status_code==201 else {}
                 status=(response.status_code,report.get("CB") is not None,report.get("KR") is not None)
+                if now-heartbeat>=300 or status!=last_status:
+                    log.info("RAFA_RADAR_ALL_WS venue freshness=%s closed_bars=%s",
+                             {n:bool(x and x["at"]) for n,x in live_motors.items()},
+                             {n:len(x["bars"]) if x else 0 for n,x in live_motors.items()})
                 if status!=last_status or now-heartbeat>=300:
                     log.info("RAFA_RADAR_L2 http=%s coinbase=%s kraken=%s ages_ms=%s",
                              *status, report)
