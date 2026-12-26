@@ -5240,6 +5240,7 @@ def scan(predictions_enabled=True):
         db.execute("DELETE FROM kalshi_only_samples WHERE observed_at < ?", (now-48*3600,))
         db.commit()
         sync_dashboard(db, now)
+    _flow_shadow_submit(open_btc, time.time())
 
 
 def telegram_test_once():
@@ -5286,6 +5287,151 @@ def main():
         except Exception:
             log.exception("Telegram assistant polling failed")
         time.sleep(SCAN_SECONDS)
+
+# Telegram research only. Independent SQLite and background thread; no alert/order API.
+def _flow_shadow_begin():
+    import queue
+    import threading
+    jobs = queue.Queue(maxsize=1)
+    threading.Thread(target=_flow_shadow_worker, args=(jobs,), daemon=True,
+                     name="rafa-telegram-flow-shadow").start()
+    return jobs
+
+
+_tg_flow_jobs = None
+
+
+def _flow_shadow_rebound(bars, at):
+    """One-minute close beyond the rejection candle, with 5m and 15m context."""
+    end = int(at // 60) * 60
+    rows = {int(x[0]):tuple(float(v) for v in x[1:5]) for x in bars if len(x) >= 5 and int(x[0])+60 <= at}
+    def frame(minutes):
+        t = end // (minutes*60) * minutes*60
+        block = [rows.get(u) for u in range(t-minutes*60,t,60)]
+        return None if not all(block) else (block[0][0], block[-1][3])
+    f5,f15 = frame(5),frame(15)
+    pull, rej, conf = (rows.get(end-i*60) for i in (3,2,1))
+    if not f5 or not f15 or not pull or not rej or not conf or at-end > 45:
+        return None
+    op,hi,lo,cl = rej
+    if hi<=lo:
+        return None
+    if all(a<b for a,b in (f5,f15)) and pull[3]<pull[0] and min(op,cl)-lo >= .30*(hi-lo) and conf[3]>max(hi,conf[0]):
+        return "UP"
+    if all(a>b for a,b in (f5,f15)) and pull[3]>pull[0] and hi-max(op,cl) >= .30*(hi-lo) and conf[3]<min(lo,conf[0]):
+        return "DOWN"
+    return None
+
+
+def _flow_shadow_pressure(rows, at):
+    """Classify unusual aggressive prints, not participant size or identity."""
+    from statistics import median
+    observed = sorted({str(x[6]):(float(x[2]),float(x[0]),float(x[1]),x[3]) for x in rows
+                       if len(x)>6 and x[3] in ("b","s") and at-120<=float(x[2])<=at}.values())
+    hist=[v for t,p,v,s in observed if t<at-30 and v>0 and p>0]
+    recent=[(t,p,v,s) for t,p,v,s in observed if t>=at-30 and v>0 and p>0]
+    if len(hist)<30 or len(recent)<8 or at-recent[-1][0]>12 or recent[-1][0]-recent[0][0]<12:
+        return None
+    base=median(hist); vol=sum(v for _,_,v,_ in recent)
+    buy=sum(v for _,_,v,s in recent if s=="b")
+    side="b" if buy>vol/2 else "s"
+    share=max(buy,vol-buy)/vol
+    if share<.65 or base<=0:
+        return None
+    large=[v for _,_,v,s in recent if s==side and v>=4*base]
+    if not large:
+        return None
+    if max(large)>=10*base and max(large)>=.30*vol:
+        family="possible_whale"
+    elif len(large)>=3 and vol>=2*(len(hist)/3)*base:
+        family="possible_shark"
+    else:
+        return None
+    move=(recent[-1][1]/recent[0][1]-1)*(1 if side=="b" else -1)
+    return family,("UP" if side=="b" else "DOWN"),round(share,3),("followthrough" if move>=.0002 else "no_confirmation")
+
+
+def _flow_shadow_worker(jobs):
+    path=os.path.join(os.path.dirname(DB_PATH) or ".", "telegram_flow_shadow_v1.sqlite3")
+    public="https://api.kraken.com/0/public/"
+    session=requests.Session()
+    log.info("RAFA_TELEGRAM_FLOW_SHADOW v1 active (no sends)")
+    def kraken(part,params):
+        response=session.get(public+part,params=params,timeout=4)
+        response.raise_for_status()
+        data=response.json()
+        if data.get("error") or not data.get("result"):
+            raise ValueError("Kraken incomplete")
+        return data["result"]
+    while True:
+        ticker,seen,expires=jobs.get()
+        try:
+            with sqlite3.connect(path,timeout=1) as shadow:
+                shadow.execute("""CREATE TABLE IF NOT EXISTS observations
+                  (ticker TEXT,family TEXT,direction TEXT,issued REAL,expires REAL,
+                   previous TEXT,detail TEXT,official TEXT,
+                   PRIMARY KEY(ticker,family,direction))""")
+                # The existing Telegram DB is read-only here. No new alert ledger writes.
+                with sqlite3.connect("file:"+DB_PATH+"?mode=ro",uri=True,timeout=.25) as original:
+                    previous=original.execute("""SELECT direction FROM kalshi_only_alerts
+                        WHERE ticker=? AND sent_at<=? AND direction IN ('UP','DOWN')
+                        ORDER BY sent_at DESC LIMIT 1""",(ticker,seen)).fetchone()
+                    for (k,) in shadow.execute("""SELECT DISTINCT ticker FROM observations
+                        WHERE official IS NULL AND expires<=? LIMIT 100""",(seen,)):
+                        result=original.execute("SELECT result FROM kalshi_only_results WHERE ticker=?",(k,)).fetchone()
+                        out={"yes":"UP","no":"DOWN","up":"UP","down":"DOWN"}.get(str(result[0]).lower()) if result else None
+                        if out:
+                            n=shadow.execute("UPDATE observations SET official=? WHERE ticker=? AND official IS NULL",(out,k)).rowcount
+                            if n:log.info("RAFA_TELEGRAM_FLOW_SHADOW settled %s %s %s",k,out,n)
+                now=time.time()
+                if now-seen>15 or expires-now<60:
+                    continue
+                data=kraken("OHLC",{"pair":"XBTUSD","interval":1,"since":int(seen)-2400})
+                bars=next(v for k,v in data.items() if k!="last")
+                rebound=_flow_shadow_rebound(bars,seen)
+                tape=kraken("Trades",{"pair":"XBTUSD","since":str(int((seen-123)*10**9))})
+                prints=next(v for k,v in tape.items() if k!="last")
+                # Never interpret a saturated page as complete observed flow.
+                flow=_flow_shadow_pressure(prints,seen) if len(prints)<1000 else None
+                if time.time()-seen>15:
+                    continue
+                observations=[]
+                if rebound:
+                    observations.append(("confirmed_rebound",rebound,{"tf":"1m close; 5m+15m context"}))
+                    if previous and previous[0]!=rebound:
+                        observations.append(("post_alert_reversal",rebound,{"note":"giro detectado, sin nueva entrada"}))
+                if flow:
+                    name,side,share,response=flow
+                    observations.append((name,side,{"aggressive_share":share,"price_response":response}))
+                for name,side,details in observations:
+                    n=shadow.execute("""INSERT OR IGNORE INTO observations
+                        VALUES (?,?,?,?,?,?,?,NULL)""",(ticker,name,side,seen,expires,
+                        previous[0] if previous else None,json.dumps(details))).rowcount
+                    if n:log.info("RAFA_TELEGRAM_FLOW_SHADOW hold %s %s %s %s",ticker,name,side,details)
+        except Exception as exc:
+            log.info("RAFA_TELEGRAM_FLOW_SHADOW skipped %s (%s); alerts unchanged",ticker,type(exc).__name__)
+
+
+def _flow_shadow_submit(markets, at):
+    global _tg_flow_jobs
+    if not markets:
+        return
+    import queue
+    try:
+        # Count only the currently open BTC contract; never vote on alerts here.
+        market=max(markets,key=lambda m:ts(m.get("open_time")) or 0)
+        expiry=ts(market.get("close_time"))
+        if expiry is None or expiry-at<60:
+            return
+        if _tg_flow_jobs is None:
+            _tg_flow_jobs=_flow_shadow_begin()
+        _tg_flow_jobs.put_nowait((market["ticker"],at,expiry))
+    except queue.Full:
+        pass
+    except Exception:
+        log.exception("RAFA_TELEGRAM_FLOW_SHADOW enqueue unavailable; alerts unchanged")
+
+
 
 if __name__ == "__main__":
     main()
