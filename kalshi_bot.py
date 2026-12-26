@@ -709,9 +709,126 @@ class _RadarL2Book:
                         volume=b+a,n=len(recent),spread=spread)
 
 
+def _rad24_extra_source(venue, recent):
+    import websocket
+    wait=2
+    while True:
+        sock=None
+        recent.pop(venue,None)
+        try:
+            if venue=="BRTI":
+                if not market_feed.key_id or not market_feed.private_key:
+                    log.info("RAFA_RADAR_FIVE BRTI unavailable: no configured market-data access")
+                    return
+                sock=websocket.create_connection("wss://external-api-ws.kalshi.com/trade-api/ws/v2",
+                                                header=market_feed._headers(),timeout=9)
+                sock.send(json.dumps({"id":1,"cmd":"subscribe","params":{
+                    "channels":["cfbenchmarks_value"],"index_ids":["BRTI"]}}))
+                last=time.monotonic()
+                while True:
+                    msg=json.loads(sock.recv())
+                    if msg.get("type")=="error":
+                        code=msg.get("msg",{}).get("code")
+                        log.warning("RAFA_RADAR_FIVE BRTI subscription rejected code=%s",code if isinstance(code,int) else "unknown")
+                        wait=90
+                        break
+                    if msg.get("type")!="cfbenchmarks_value":
+                        if time.monotonic()-last>35:
+                            raise ValueError("BRTI stale")
+                        continue
+                    body=msg.get("msg",{})
+                    if body.get("index_id")!="BRTI":
+                        continue
+                    raw=body.get("data")
+                    data=json.loads(raw) if isinstance(raw,str) else {}
+                    avg=body.get("avg_60s_data") or {}
+                    stamp=float(data.get("time",0))/1000
+                    p=float(data.get("value",0))
+                    value=float(avg.get("value",0))
+                    n=int(avg.get("window_size",0))
+                    if time.time()-5<=stamp<=time.time()+1 and p>0 and value>0 and 55<=n<=65:
+                        recent[venue]={"at":stamp,"price":p,"mean":value,"n":n}
+                        last=time.monotonic()
+                        wait=2
+            else:
+                sock=websocket.create_connection("wss://api-pub.bitfinex.com/ws/2",timeout=9)
+                sock.send(json.dumps({"event":"subscribe","channel":"book","symbol":"tBTCUSD","prec":"P0","freq":"F0","len":"25"}))
+                chan=None
+                book={}
+                previous=0
+                while True:
+                    msg=json.loads(sock.recv())
+                    if isinstance(msg,dict):
+                        if msg.get("event")=="subscribed" and msg.get("symbol")=="tBTCUSD":
+                            chan=msg.get("chanId")
+                        if msg.get("event")=="error" or msg.get("code") in (20051,20060):
+                            raise ValueError("Bitfinex subscription/reset")
+                        continue
+                    if len(msg)<2 or msg[0]!=chan or not isinstance(msg[1],list) or not msg[1]:
+                        continue
+                    block=msg[1]
+                    if isinstance(block[0],list):
+                        book.clear()
+                        rows=block
+                    else:
+                        if not book:
+                            continue
+                        rows=[block]
+                    for price,count,amount in rows:
+                        p,a=float(price),float(amount)
+                        if not(math.isfinite(p) and math.isfinite(a)) or p<=0:
+                            raise ValueError("bad Bitfinex level")
+                        if count==0:
+                            book.pop(p,None)
+                        elif a:
+                            book[p]=a
+                    now=time.time()
+                    if now-previous<.4:
+                        continue
+                    previous=now
+                    bids=sorted(((p,a) for p,a in book.items() if a>0),reverse=True)
+                    asks=sorted((p,-a) for p,a in book.items() if a<0)
+                    if len(bids)<5 or len(asks)<5 or bids[0][0]>=asks[0][0]:
+                        recent.pop(venue,None)
+                        continue
+                    # Channel exposes local receipt timing here, not an exchange timestamp.
+                    b=sum(a/(1+i) for i,(_,a) in enumerate(bids[:5]))
+                    a=sum(a/(1+i) for i,(_,a) in enumerate(asks[:5]))
+                    recent[venue]={"at":now,"price":(bids[0][0]+asks[0][0])/2,
+                                  "balance":(b-a)/(b+a),"clock":"received"}
+                    wait=2
+        except Exception as exc:
+            log.warning("RAFA_RADAR_FIVE %s reconnect %s",venue,type(exc).__name__)
+        finally:
+            recent.pop(venue,None)
+            if sock is not None:
+                try:sock.close(timeout=1)
+                except Exception:pass
+        time.sleep(wait)
+        wait=min(120,wait*2)
+
+
+def _rad24_same_kalshi_book(now):
+    with market_feed.lock:
+        tickers=[t for t in market_feed.tickers if t.startswith("KXBTC15M-")]
+    for ticker in reversed(tickers):
+        book=market_feed._book(ticker,ws_only=True)
+        if not book or now-book[2]>5 or book[2]>now+.5:
+            continue
+        bids,asks=ladders(book[0],"UP")
+        if bids and asks:
+            return dict(ticker=ticker,at=book[2],bid=float(bids[0][0]),ask=float(asks[0][0]),
+                        bidDepth=float(sum(q for _,q in bids[:5])),
+                        askDepth=float(sum(q for _,q in asks[:5])))
+    return None
+
+
 def _rad24_l2_worker(key, auth):
     import threading
     live={}
+    extra={}
+    for venue in ("BF","BRTI"):
+        threading.Thread(target=_rad24_extra_source,args=(venue,extra),daemon=True,name="rafa-source-"+venue).start()
     endpoints={
         "CB":("wss://ws-feed.exchange.coinbase.com",
               [{"type":"subscribe","product_ids":["BTC-USD"],"channels":["level2_batch"]}]),
@@ -769,7 +886,8 @@ def _rad24_l2_worker(key, auth):
             last_send=now
             try:
                 k,c=live.get("KR"),live.get("CB")
-                frame={"KR":k.quote if k else None,"CB":c.quote if c else None,"trade":k.trade if k else None}
+                frame={"KR":k.quote if k else None,"CB":c.quote if c else None,"trade":k.trade if k else None,
+                       "BF":extra.get("BF"),"BRTI":extra.get("BRTI"),"K":_rad24_same_kalshi_book(now)}
                 response=session.post(_RAD24_ORIGIN+"/api/lead-l2",json=frame,headers=headers,
                                       timeout=5,allow_redirects=False)
                 report=response.json().get("books",{}) if response.status_code==201 else {}
