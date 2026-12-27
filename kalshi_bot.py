@@ -5898,6 +5898,10 @@ def scan(predictions_enabled=True):
                     and ((abs((closes-opened)-900) <= 60) if is_eth else (closes-opened <= 960))):
                 active_tickers.append(ticker)
     market_feed.set_tickers(active_tickers)
+    try:
+        _tg_jump_set_targets([m for d in (payload,eth_payload) for m in (d or {}).get("markets",[])], now)
+    except Exception:
+        log.warning("RAFA_TG_JUMP target selection unavailable; predictions unchanged")
     # Keep spot histories fresh for learned feature vectors and combo price projections.
     kraken_trend(now)  # Spot prices confirm combo legs; they do not alter individual BTC signals.
     eth_kraken_trend(now)
@@ -6100,6 +6104,10 @@ def main():
     log.info("RAFA_Q_LEARNING active %s: live veto on repeated losses, same official settlement memory, no orders",_TG_Q_VERSION)
     btc_assistant.register_commands()
     _rad24_start()
+    try:
+        _tg_jump_start()
+    except Exception:
+        log.warning("RAFA_TG_JUMP unavailable; predictions unchanged")
     previous_mode = None
     shadow_counts_last = {}
     shadow_counts_next = 0.0
@@ -6375,6 +6383,228 @@ def _flow_shadow_submit(markets, at):
     except Exception:
         log.exception("RAFA_TELEGRAM_FLOW_SHADOW enqueue unavailable; alerts unchanged")
 
+
+
+# Salto de cotización: observación separada para el dueño; nunca predice ni cursa órdenes.
+_TG_JUMP_POLL=6
+_TG_JUMP_WINDOW=15
+_TG_JUMP_MAX_AGE=12
+_tg_jump_targets=()
+_tg_jump_thread=None
+
+
+def _tg_jump_set_targets(markets, now):
+    global _tg_jump_targets
+    chosen={}
+    for m in markets:
+        ticker=m.get("ticker")
+        if not isinstance(ticker,str):
+            continue
+        asset="BTC" if ticker.startswith("KXBTC15M-") else "ETH" if ticker.startswith("KXETH15M-") else None
+        if asset is None or m.get("status") not in ("active","open"):
+            continue
+        opened,closes=ts(m.get("open_time")),ts(m.get("close_time"))
+        if opened is None or closes is None or not opened<=now<closes or abs(closes-opened-900)>60:
+            continue
+        if asset not in chosen or closes<chosen[asset][3]:
+            chosen[asset]=(asset,ticker,opened,closes)
+    _tg_jump_targets=tuple(chosen.values())
+
+
+def _tg_jump_trade_rows(rows,ticker,start,end,threshold):
+    bins,seen={},set()
+    for r in rows:
+        if not isinstance(r,dict) or r.get("ticker")!=ticker:
+            continue
+        ident=r.get("trade_id")
+        if not isinstance(ident,str) or not ident or ident in seen:
+            continue
+        try:
+            when=datetime.fromisoformat(r["created_time"].replace("Z","+00:00"))
+            if when.tzinfo is None:
+                continue
+            t=when.timestamp()
+            p=float(r["yes_price_dollars"])*100
+            q=float(r.get("count_fp",r.get("count")))
+        except (KeyError,AttributeError,TypeError,ValueError,OverflowError):
+            continue
+        if not start<=t<end or not (0<p<100 and 0<q and math.isfinite(q)):
+            continue
+        seen.add(ident)
+        second=math.floor(t)
+        k=(second,math.floor(p/5))
+        n,volume,value=bins.get(k,(0,0,0))
+        bins[k]=(n+1,volume+q,value+q*p)
+    points=sorted((second,v/s,s) for (second,_),(n,s,v) in bins.items() if n>=2 and s>=100 and math.isfinite(v))
+    picks={}
+    low=high=None
+    j=0
+    while j<len(points):
+        i=j
+        at=points[i][0]
+        while j<len(points) and points[j][0]==at:
+            j+=1
+        current=points[i:j]
+        for point in current:
+            for side,anchor in (("UP",low),("DOWN",high)):
+                if anchor is None:
+                    continue
+                sign=1 if side=="UP" else -1
+                change=sign*(point[1]-anchor[1])
+                if change<=0 or change<=picks.get(side,{}).get("delta",0):
+                    continue
+                picks[side]={"side":side,"at":at,"from_at":anchor[0],"delta":change,
+                             "before":anchor[1] if sign==1 else 100-anchor[1],
+                             "after":point[1] if sign==1 else 100-point[1],
+                             "volume_from":anchor[2],"volume_to":point[2]}
+        for point in current:
+            if low is None or point[1]<low[1]:
+                low=point
+            if high is None or point[1]>high[1]:
+                high=point
+    if not picks and (len(points)<2 or points[0][0]==points[-1][0]):
+        return None,[]
+    span=round(max((x["delta"] for x in picks.values()),default=0),1)
+    return span,[x for x in picks.values() if x["delta"]>=threshold]
+
+
+def _tg_jump_threshold(db,asset,at):
+    rows=db.execute("SELECT ticker,span FROM jump_windows WHERE asset=? AND at>=? AND at<? ORDER BY at DESC LIMIT 120",
+                    (asset,at-3*86400,at)).fetchall()
+    spans=sorted(r[1] for r in rows if 0<=r[1]<=100)
+    return 25 if len(spans)<24 or len({r[0] for r in rows})<6 else min(42,max(25,math.ceil(spans[math.floor((len(spans)-1)*.8)]+8)))
+
+
+def _tg_jump_init(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS jump_windows(asset TEXT NOT NULL,ticker TEXT NOT NULL,at INTEGER NOT NULL,span REAL NOT NULL,PRIMARY KEY(asset,ticker,at));
+        CREATE TABLE IF NOT EXISTS jump_notices(asset TEXT NOT NULL,ticker TEXT NOT NULL,at INTEGER NOT NULL,side TEXT NOT NULL,delta REAL NOT NULL,delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(ticker,side,at));
+        CREATE INDEX IF NOT EXISTS jump_windows_asset_time ON jump_windows(asset,at);
+    """)
+
+
+def _tg_jump_process(db,asset,ticker,rows,start,end,boot,closes,sender,clock=time.time):
+    now=clock()
+    if not start>=boot or end-start<2 or not end<=now<closes or now-end>5:
+        return (None,0,0)
+    period=(end-1)//30*30
+    threshold=_tg_jump_threshold(db,asset,period)
+    span,events=_tg_jump_trade_rows(rows,ticker,start,end,threshold)
+    if span is None:
+        return (threshold,0,0)
+    # Learn once per 30s/ticker; BTC and ETH never contribute to one another.
+    db.execute("INSERT OR IGNORE INTO jump_windows VALUES (?,?,?,?)",(asset,ticker,period,span))
+    db.commit()
+    sent=0
+    for event in sorted(events,key=lambda e:(e["at"],e["delta"]),reverse=True):
+        now=clock()
+        if not 0<=now-event["at"]<=_TG_JUMP_MAX_AGE or now>=closes or event["from_at"]<boot:
+            continue
+        side=event["side"]
+        # Reserve durably before Telegram: network ambiguity/restarts never cause a resend.
+        new=db.execute("""INSERT OR IGNORE INTO jump_notices(asset,ticker,at,side,delta)
+                         SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM jump_notices WHERE ticker=? AND side=? AND at BETWEEN ? AND ?)
+                         AND NOT EXISTS(SELECT 1 FROM jump_notices WHERE asset=? AND at BETWEEN ? AND ?)""",
+                       (asset,ticker,event["at"],side,event["delta"],ticker,side,event["at"]-12,event["at"]+12,
+                        asset,event["at"]-30,event["at"]+30)).rowcount
+        db.commit()
+        if not new:
+            continue
+        msg=(f"⚡ Salto de cotización · {asset}\nContrato: {ticker}\n"
+             f"{side} negociado: {event['before']:.1f}¢ → {event['after']:.1f}¢ (+{event['delta']:.1f}¢)\n"
+             f"Volumen confirmado: {event['volume_from']:.0f} → {event['volume_to']:.0f} contratos · umbral {threshold}¢\n"
+             "Observación de movimiento ya ocurrido. No es predicción ni recomendación de entrada.")
+        # Existing owner-only Telegram route; never broadcast/subscriber channel.
+        ok=bool(sender(msg))
+        db.execute("UPDATE jump_notices SET delivered=? WHERE ticker=? AND side=? AND at=?",
+                   (int(ok),ticker,side,event["at"]))
+        db.commit()
+        log.info("RAFA_TG_JUMP event asset=%s ticker=%s side=%s delta=%.1f threshold=%s accepted=%s",
+                 asset,ticker,side,event["delta"],threshold,ok)
+        sent+=int(ok)
+    return (threshold,len(events),sent)
+
+
+def _tg_jump_fetch(session,ticker,start,end):
+    cursor=None
+    rows=[]
+    for _ in range(2):
+        params={"ticker":ticker,"min_ts":start,"max_ts":end,"limit":1000}
+        if cursor:
+            params["cursor"]=cursor
+        r=session.get(BASE+"/markets/trades",params=params,timeout=3,allow_redirects=False)
+        if r.status_code==429:
+            after=r.headers.get("Retry-After","")
+            if after.isdecimal():
+                wait=min(86400,max(10,int(after)))
+            else:
+                from email.utils import parsedate_to_datetime
+                try:wait=min(86400,max(10,int(parsedate_to_datetime(after).timestamp()-time.time()+1)))
+                except (TypeError,ValueError,OverflowError):wait=30
+            return None,wait
+        if not r.ok:
+            return None,15
+        payload=r.json()
+        if not isinstance(payload,dict) or not isinstance(payload.get("trades"),list):
+            return None,15
+        rows.extend(payload["trades"])
+        next_cursor=payload.get("cursor")
+        if not next_cursor:
+            return rows,0
+        if next_cursor==cursor or not isinstance(next_cursor,str):
+            return None,0
+        cursor=next_cursor
+    # Incomplete tape cannot support a notice or influence the adaptive baseline.
+    return None,0
+
+
+def _tg_jump_loop():
+    boot=math.ceil(time.time())
+    path=os.path.join(os.path.dirname(DB_PATH) or ".", "rafa_telegram_quote_jumps_v1.sqlite3")
+    session=requests.Session()
+    cooldown=last_health=last_error=0
+    reads={}
+    log.info("RAFA_TG_JUMP v1 started for BTC and ETH (private market observations; no orders)")
+    while True:
+        tick=time.time()
+        try:
+            mode,_=daily_bot_schedule()
+            if mode!="paused" and not alerts_paused() and tick>=cooldown:
+                with sqlite3.connect(path,timeout=1) as db:
+                    _tg_jump_init(db)
+                    for asset,ticker,opened,closes in _tg_jump_targets:
+                        end=math.floor(time.time())
+                        start=max(boot,math.ceil(opened),end-_TG_JUMP_WINDOW)
+                        if end-start<2 or end>=closes:
+                            continue
+                        rows,wait=_tg_jump_fetch(session,ticker,start,end)
+                        if wait:
+                            cooldown=time.time()+wait
+                            reads[asset]="rate/error backoff"
+                            break
+                        if rows is None:
+                            reads[asset]="incomplete tape"
+                            continue
+                        t,n,sent=_tg_jump_process(db,asset,ticker,rows,start,end,boot,closes,notify)
+                        reads[asset]={"ticker":ticker,"prints":len(rows),"threshold":t,"events":n,"sent":sent}
+                    if tick-last_health>=60:
+                        last_health=tick
+                        db.execute("DELETE FROM jump_windows WHERE at<?",(int(tick)-7*86400,))
+                        db.execute("DELETE FROM jump_notices WHERE at<?",(int(tick)-30*86400,))
+                        log.info("RAFA_TG_JUMP health %s",reads)
+        except (requests.RequestException,sqlite3.Error,ValueError,TypeError) as exc:
+            if tick-last_error>=60:
+                last_error=tick
+                log.warning("RAFA_TG_JUMP skipped (%s); predictions unchanged",type(exc).__name__)
+        time.sleep(max(1,_TG_JUMP_POLL-(time.time()-tick)))
+
+
+def _tg_jump_start():
+    global _tg_jump_thread
+    if _tg_jump_thread is None:
+        from threading import Thread
+        _tg_jump_thread=Thread(target=_tg_jump_loop,daemon=True,name="rafa-telegram-quote-jump")
+        _tg_jump_thread.start()
 
 
 if __name__ == "__main__":
