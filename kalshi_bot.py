@@ -23,7 +23,7 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SCAN_SECONDS = min(5, max(1, int(os.getenv("SCAN_SECONDS", "5"))))
 COMBO_WINDOW_SECONDS = 180
-COMBO_DIVERGENCE_ALERT_ENABLED = True
+COMBO_DIVERGENCE_ALERT_ENABLED = False
 COMBO_DIVERGENCE_CONFIRM_SECONDS = 10
 OPENING_REVIEW_SECONDS = 20
 OPENING_IMPULSE_ENABLED = False  # Legacy opening signal remains paused.
@@ -73,6 +73,7 @@ RULES_SNAPSHOT = json.dumps({
     "series": SERIES, "eth_series": ETH_SERIES,
     "scan_seconds": SCAN_SECONDS, "opening_prediction_delay_seconds": OPENING_REVIEW_SECONDS,
     "combo_window_seconds": COMBO_WINDOW_SECONDS,
+    "telegram_combo_alerts_enabled": False,
     "signal_rule": "Send standalone BTC early-entry, false-impulse, and possible/confirmed Kalshi reversal alerts throughout each open 15-minute contract; keep them independent from the BTC+ETH combo.",
     "extreme_reversal_alert": {"enabled": EXTREME_REVERSAL_ALERTS_ENABLED, "start_probability": str(EXTREME_REVERSAL_START_PROBABILITY), "minimum_pullback": str(EXTREME_REVERSAL_MIN_RETRACE), "minimum_current_favorite": str(EXTREME_REVERSAL_MIN_CURRENT_FAVORITE), "lookback_seconds": EXTREME_REVERSAL_LOOKBACK_SECONDS, "owner_only": True, "series": [SERIES, ETH_SERIES]},
     "independent_btc_alerts": {"early_entry_min_yes_move": str(EARLY_ENTRY_MIN_MOVE), "early_entry_min_recent_move": str(EARLY_ENTRY_MIN_RECENT_MOVE), "early_entry_max_side_probability": str(EARLY_ENTRY_MAX_SIDE_PROBABILITY), "early_entry_min_spot_move_30s": str(EARLY_ENTRY_MIN_SPOT_30S), "early_entry_min_spot_move_15s": str(EARLY_ENTRY_MIN_SPOT_15S), "false_impulse_min_move": str(FALSE_IMPULSE_MIN_MOVE), "false_impulse_min_retrace": str(FALSE_IMPULSE_MIN_RETRACE), "phases": ["EARLY_ENTRY", "FALSE_IMPULSE"]},
@@ -84,7 +85,7 @@ RULES_SNAPSHOT = json.dumps({
     "combo_quality_filters_enabled": COMBO_QUALITY_FILTERS_ENABLED,
     "combo_kraken_reference_enabled": True,
     "combo_rule": "In the final three minutes, analyze BTC and ETH independently. Settlement direction follows the higher Kalshi implied side for both assets. The independent ETH combo score remains a settlement forecast, but a favorite that rounds to at least 90% takes precedence. Project the ETH YES quote separately from its recent Kalshi quote movement.",
-    "combo_quality_gate": "Paused; preserve confidence and settlement data for evaluation without suppressing combo alerts",
+    "combo_quality_gate": "Retired; retain historical case evaluation only, without Telegram combo alerts",
     "learning": "Every 3 hours, review combo-only accuracy from official BTC/ETH settlements; after enough examples, fit bounded per-asset weights and keep every accepted version in persistent history",
     "combo_learning_minimums": {"recent_pairs": COMBO_REVIEW_MIN_PAIRS, "training_legs": COMBO_TRAIN_MIN_LEGS, "poor_pair_accuracy": COMBO_POOR_PAIR_ACCURACY},
     "telegram_q_learning": {"version": "tg-q-terminal-v1", "families": ["MID_5M", "COMBO"], "reward": "official direction hit +1, miss -1.25; additional veto only", "same_pattern_only": True},
@@ -4259,50 +4260,8 @@ def backfill_combo_cross_pattern_examples(db, now):
 
 
 def maybe_send_combo_cross_pattern_alert(db, combo_key, btc_leg, eth_leg, now):
-    ensure_combo_learning_tables(db)
-    if db.execute("SELECT 1 FROM kalshi_combo_cross_pattern_alerts WHERE combo_key=?",
-                  (combo_key,)).fetchone():
-        return
-    btc_components, eth_components = btc_leg.get("components"), eth_leg.get("components")
-    if not btc_components or not eth_components:
-        return
-    pattern_key = _combo_cross_pattern_key(
-        btc_leg["direction"], eth_leg["direction"], btc_components, eth_components)
-    settled = db.execute("""SELECT btc_actual,eth_actual
-        FROM kalshi_combo_cross_pattern_examples
-        WHERE combo_version=? AND pattern_key=?""",
-        (COMBO_RULE_VERSION, pattern_key)).fetchall()
-    sample_count = len(settled)
-    if sample_count < 10:
-        return
-    counts = {}
-    for btc_actual, eth_actual in settled:
-        pair = (btc_actual, eth_actual)
-        counts[pair] = counts.get(pair, 0) + 1
-    candidates = [(pair, count) for pair, count in counts.items()
-                  if pair in (("UP", "DOWN"), ("DOWN", "UP"))
-                  and count / sample_count >= 0.60]
-    if not candidates:
-        return
-    (btc_target, eth_target), matching_count = max(candidates, key=lambda item: item[1])
-    accuracy = matching_count / sample_count
-    message = (
-        "🧠 PATRÓN CRUZADO REPETIDO · ALERTA APARTE\n"
-        f"BTC {direction_label(btc_target)} · ETH {direction_label(eth_target)}\n"
-        f"Se repitió en {matching_count} de {sample_count} casos comparables "
-        f"({accuracy:.0%}).\n"
-        "Basado en cierres oficiales anteriores. Es una alerta experimental; "
-        "no cambia el combo normal ni ejecuta órdenes."
-    )
-    if notify(message, db=db, broadcast=True):
-        db.execute("""INSERT OR IGNORE INTO kalshi_combo_cross_pattern_alerts
-            (combo_key,pattern_key,predicted_btc,predicted_eth,sample_count,
-             matching_count,accuracy,sent_at)
-            VALUES (?,?,?,?,?,?,?,?)""",
-            (combo_key, pattern_key, btc_target, eth_target, sample_count,
-             matching_count, accuracy, now))
-        log.info("Cross combo pattern alert sent: %s %s/%s; %d/%d",
-                 combo_key, btc_target, eth_target, matching_count, sample_count)
+    """Retired; historical examples remain available."""
+    return None
 
 
 def evaluate_combo_reviews(db, now):
@@ -4340,35 +4299,8 @@ def evaluate_combo_reviews(db, now):
             continue
         record_combo_leg_outcome(db, combo_key, "BTC", btc_ticker, btc_pred, btc_actual, now)
         record_combo_leg_outcome(db, combo_key, "ETH", eth_ticker, eth_pred, eth_actual, now)
-        evaluated = db.execute("""SELECT c.btc_direction,c.eth_direction,b.result,e.result
-            FROM kalshi_combo_forecasts c
-            JOIN kalshi_only_results b ON b.ticker=c.btc_ticker
-            JOIN kalshi_only_results e ON e.ticker=c.eth_ticker
-            WHERE c.alert_sent=1 AND b.result IN ('yes','no') AND e.result IN ('yes','no')""").fetchall()
-        wins = sum((bd == "UP") == (br == "yes") and
-                   (ed == "UP") == (er == "yes")
-                   for bd, ed, br, er in evaluated)
-        total = len(evaluated)
-        losses = total-wins
-        accuracy = wins/total if total else 0.0
-        message_lines = [
-            "🏁 RESULTADO OFICIAL DEL COMBO BTC + ETH",
-            f"🧾 BTC {btc_ticker}: pronóstico {direction_label(btc_pred)} · oficial {btc_result.upper()} {'✅' if btc_ok else '❌'}",
-            f"🧾 ETH {eth_ticker}: pronóstico {direction_label(eth_pred)} · oficial {eth_result.upper()} {'✅' if eth_ok else '❌'}",
-            f"🏁 Combo: {'✅ ACERTÓ LAS DOS PATAS' if combo_ok else '❌ NO ACERTÓ EL COMBO'}",
-        ]
-        message_lines.append(
-            f"📊 Acumulado: {wins} acertados · {losses} fallados de {total} ({accuracy:.0%} de combos completos)."
-        )
-        message = "\n".join(message_lines)
-        if alerts_paused():
-            db.execute("INSERT OR IGNORE INTO kalshi_combo_reviews VALUES (?,?)",
-                       (combo_key, now))
-            log.info("Combo result evaluated and saved during notification pause: %s",
-                     combo_key)
-        elif notify(message, db=db, broadcast=True):
-            db.execute("INSERT OR IGNORE INTO kalshi_combo_reviews VALUES (?,?)",
-                       (combo_key, now))
+        db.execute("INSERT OR IGNORE INTO kalshi_combo_reviews VALUES (?,?)", (combo_key, now))
+        log.info("Historical combo evaluated silently: %s; joint_success=%s", combo_key, combo_ok)
 
 
 def check_results(db, now):
@@ -5405,172 +5337,8 @@ def _tg_combo_repeated_loss(db, key, btc, eth, now):
     return False
 
 def send_btc_eth_combo(db, btc_market, eth_market, now):
-    btc_close, eth_close = ts(btc_market.get("close_time")), ts(eth_market.get("close_time"))
-    if btc_close is None or eth_close is None or abs(btc_close-eth_close) > 2:
-        return
-    remaining = btc_close-now
-    if not (0 < remaining <= COMBO_WINDOW_SECONDS):
-        return
-    ensure_combo_forecast_table(db)
-    if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
-        ensure_combo_btc_direction_trial_table(db)
-    btc_leg = combo_leg(db, btc_market, now, "BTC")
-    eth_leg = combo_leg(db, eth_market, now, "ETH")
-    if btc_leg is None or eth_leg is None:
-        return
-    combo_key = btc_leg["ticker"] + "|" + eth_leg["ticker"]
-    ensure_combo_forecast_table(db)
-    if db.execute("SELECT 1 FROM kalshi_combo_forecasts WHERE combo_key=?",
-                  (combo_key,)).fetchone():
-        return
-    btc_market_probability = (btc_leg["yes_mid"] if btc_leg["direction"] == "UP"
-                              else Decimal("1")-btc_leg["yes_mid"])
-    eth_market_probability = (eth_leg["yes_mid"] if eth_leg["direction"] == "UP"
-                              else Decimal("1")-eth_leg["yes_mid"])
-    if (COMBO_QUALITY_FILTERS_ENABLED and
-            (btc_market_probability < COMBO_MIN_MARKET_PROBABILITY
-             or eth_market_probability < COMBO_MIN_MARKET_PROBABILITY)):
-        record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, False)
-        log.info(
-            "Combo shadowed: Kalshi odds disagree with direction or are below %.0f%% "
-            "(BTC=%.1f%%, ETH=%.1f%%)",
-            float(COMBO_MIN_MARKET_PROBABILITY*100),
-            float(btc_market_probability*100), float(eth_market_probability*100))
-        return
-    # Calibrate only against candidates from this exact combo algorithm version.
-    probability_stats, pair_hits, pair_n = combo_history_summary(
-        db, now, btc_leg["direction"], eth_leg["direction"])
-    pair_accuracy = pair_hits / pair_n if pair_n else 0.0
-    log.info("Internal combo calibration: %s", probability_stats.replace("\n", " | "))
-    if (COMBO_QUALITY_FILTERS_ENABLED and
-            (pair_n < COMBO_MIN_SETTLED or pair_accuracy < COMBO_MIN_JOINT_ACCURACY)):
-        record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, False)
-        log.info(
-            "Combo alert suppressed; shadow candidate retained: %s joint=%d/%d "
-            "(%.1f%%), minimum=%d outcomes and %.1f%% accuracy",
-            combo_key, pair_hits, pair_n, pair_accuracy*100,
-            COMBO_MIN_SETTLED, COMBO_MIN_JOINT_ACCURACY*100)
-        return
-    if _tg_win_seen(db,"COMBO",combo_key):
-        return
-    match=_tg_combo_winner_key(btc_leg,eth_leg)
-    losing=_tg_combo_repeated_loss(db,combo_key,btc_leg,eth_leg,now)
-    verdict=_tg_combo_winner(db,combo_key,match,now)
-    if losing or not verdict[0]:
-        if losing:
-            verdict=(False,verdict[1],verdict[2],"pérdidas repetidas en alertas propias")
-        if match is not None:
-            _tg_win_hold(db,"COMBO",combo_key,match[0],now,btc_close,
-                         btc_leg["ticker"],btc_leg["direction"],eth_leg["ticker"],eth_leg["direction"],verdict)
-        return
-    btc_move_label = "Subida" if btc_leg["direction"] == "UP" else "Bajada"
-    eth_move_label = "Subida" if eth_leg["direction"] == "UP" else "Bajada"
-    eth_eta = max(0, int(eth_leg["eta_seconds"]))
-    eth_eta_label = f"{eth_eta//60:02d}:{eth_eta%60:02d}"
-    projection_horizon = min(max(0, int(remaining)), 300)
-    projection_horizon_label = f"{projection_horizon//60:02d}:{projection_horizon%60:02d}"
-    btc_up_pct = int((btc_leg["yes_mid"] * 100).to_integral_value(rounding=ROUND_HALF_UP))
-    eth_up_pct = int((eth_leg["yes_mid"] * 100).to_integral_value(rounding=ROUND_HALF_UP))
-    btc_odds_line = (
-        f"Probabilidades Kalshi al momento: UP {btc_up_pct}% · DOWN {100-btc_up_pct}%\n"
-    )
-    eth_odds_line = (
-        f"Probabilidades Kalshi al momento: UP {eth_up_pct}% · DOWN {100-eth_up_pct}%\n"
-    )
-    eth_sign = "+" if eth_leg.get("quote_direction", eth_leg["direction"]) == "UP" else "-"
-    eth_model_line = (
-        f"Modelo independiente ETH al cierre: {direction_label(eth_leg['model_direction'])}\n"
-        if eth_leg.get("model_direction") not in (None, eth_leg["direction"]) else ""
-    )
-    if btc_leg["start"] is None:
-        btc_price = (f"Precio actual Kraken BTC/USD: USD {btc_leg['kraken_price']:,.2f}."
-                     if btc_leg.get("kraken_price") is not None
-                     else "Precio BTC/USD de Kraken: reuniendo cotización.")
-        btc_block = (
-            "₿ BTC — KALSHI + CONFIRMACIÓN KRAKEN\n"
-            f"Dirección prevista: {direction_label(btc_leg['direction'])}\n"
-            f"Probabilidad mayor Kalshi: {btc_leg['market_probability']:.0%}\n"
-            f"{btc_odds_line}"
-            f"{btc_price} Proyección: reuniendo trayectoria.\n\n"
-        )
-    else:
-        btc_sign = "+" if btc_leg["direction"] == "UP" else "-"
-        btc_eta = max(0, int(btc_leg["eta_seconds"]))
-        btc_eta_label = f"{btc_eta//60:02d}:{btc_eta%60:02d}"
-        btc_block = (
-            "₿ BTC — PRECIO Y CONFIRMACIÓN KRAKEN\n"
-            f"Dirección prevista: {direction_label(btc_leg['direction'])}\n"
-            f"Probabilidad de la dirección de prueba Kalshi: {btc_leg['market_probability']:.0%}\n"
-            f"{btc_odds_line}"
-            f"Precio BTC de referencia: USD {btc_leg['start']:,.2f}\n"
-            f"Movimiento estimado hasta el primer objetivo: {btc_sign}USD {btc_leg['move_amount']:,.2f}\n"
-            f"Primer objetivo BTC: USD {btc_leg['target']:,.2f}\n"
-            f"Precio BTC proyectado al horizonte: USD {btc_leg['projected']:,.2f}\n"
-            f"Tiempo estimado hasta el primer objetivo: {btc_eta_label}\n\n"
-        )
-    eth_kraken_line = (
-        f"🌐 Kraken ETH/USD de confirmación: USD {eth_leg['kraken_price']:,.2f}\n"
-        if eth_leg.get("kraken_price") is not None else ""
-    )
-    message = (
-        "🧩 COMBO BTC + ETH · ÚLTIMOS 3 MIN\n"
-        f"⏳ Horizonte común de proyección: {projection_horizon_label}\n\n"
-        f"{btc_block}"
-        "◆ ETH — CONTRATO KALSHI YES\n"
-        f"{eth_kraken_line}"
-        f"Dirección prevista al cierre: {direction_label(eth_leg['direction'])}\n"
-        f"{eth_model_line}"
-        f"Tendencia reciente de la cotización YES: {direction_label(eth_leg.get('quote_direction', eth_leg['direction']))}\n"
-        f"{eth_odds_line}"
-        f"Cotización YES actual: USD {eth_leg['start']:.3f} por contrato\n"
-        f"Movimiento estimado de YES: {eth_sign}USD {eth_leg['move_amount']:.3f} por contrato\n"
-        f"Cotización YES proyectada al horizonte: USD {eth_leg['projected']:.3f} por contrato\n"
-        f"Tiempo estimado hasta el objetivo: {eth_eta_label}\n\n"
-        "🏁 La liquidación oficial de BTC y ETH se informa por separado "
-        "cuando Kalshi publique ambos resultados."
-    )
-    if not notify(message, db=db, broadcast=True,
-                   subscriber_msg=(
-                       f"COMBO · BTC {subscriber_direction_label(btc_leg['direction'])} · "
-                       f"ETH {subscriber_direction_label(eth_leg['direction'])}\n"
-                       f"{subscriber_acceptance_line(db, combo=True)}")):
-        return
-    accepted_at = time.time()
-    record_combo_candidate(db, combo_key, btc_leg, eth_leg, now, btc_close, True)
-    try:
-        combo_quote_shadow_register(db, combo_key, btc_leg, eth_leg, accepted_at, min(btc_close, eth_close))
-    except Exception:
-        log.exception("COMBO_COST_SHADOW observation failed; alert unchanged")
-    if COMBO_BTC_DIRECTION_TRIAL_ENABLED:
-        model_score = float(btc_leg["combo_score"])
-        prior_direction = (
-            None if abs(model_score) < 0.08
-            else ("UP" if model_score > 0 else "DOWN")
-        )
-        db.execute("""INSERT OR IGNORE INTO kalshi_combo_btc_direction_trial
-            (combo_key,ticker,issued_at,active_direction,prior_direction,model_score)
-            VALUES (?,?,?,?,?,?)""",
-            (combo_key, btc_ticker, now, btc_leg["direction"], prior_direction,
-             model_score))
-    record_combo_leg_features(db, combo_key, btc_leg, now)
-    record_combo_leg_features(db, combo_key, eth_leg, now)
-    maybe_send_combo_cross_pattern_alert(db, combo_key, btc_leg, eth_leg, now)
-    for leg in (btc_leg, eth_leg):
-        db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
-            (ticker,phase,sent_at,direction,bot_version,rules_snapshot)
-            VALUES (?,?,?,?,?,?)""",
-            (leg["ticker"], "COMBO_5M", now, leg["direction"], BOT_VERSION, RULES_SNAPSHOT))
-    btc_features = btc_leg.get("model_features")
-    if btc_features is not None:
-        db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
-            (id,ticker,phase,predicted_direction,issued_at,close_at,status,source,
-             bot_version,rules_snapshot,model_features)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (f"kalshi-combo-btc:{combo_key}", btc_leg["ticker"], "COMBO_5M",
-             btc_leg["direction"], now, btc_close, "pending", "bot_forecast",
-             BOT_VERSION, RULES_SNAPSHOT,
-             json.dumps(btc_features, separators=(",", ":"))))
-    log.info("BTC+ETH combo sent: %s / %s", btc_leg["direction"], eth_leg["direction"])
+    """Retired; Telegram combo alerts cannot be reactivated by the scan."""
+    return None
 
 
 def daily_bot_schedule(now=None):
@@ -5665,67 +5433,8 @@ def ensure_combo_divergence_alert_table(db):
 
 
 def monitor_combo_divergence(db, btc_market, eth_market, now):
-    """Owner-only, preliminary BTC bullish-breakout + ETH bearish-rejection alert."""
-    if not COMBO_DIVERGENCE_ALERT_ENABLED:
-        return
-    btc_open = ts(btc_market.get("open_time"))
-    eth_open = ts(eth_market.get("open_time"))
-    btc_close = ts(btc_market.get("close_time"))
-    eth_close = ts(eth_market.get("close_time"))
-    if (None in (btc_open, eth_open, btc_close, eth_close)
-            or abs(btc_close-eth_close) > 2
-            or abs((btc_close-btc_open)-900) > 60
-            or abs((eth_close-eth_open)-900) > 60
-            or now-min(btc_open, eth_open) < 180
-            or min(btc_close, eth_close)-now < 60):
-        return
-    btc_strike = dec(btc_market.get("floor_strike"))
-    eth_strike = dec(eth_market.get("floor_strike"))
-    btc_now = kraken_last_quote[1] if kraken_last_quote and now-kraken_last_quote[0] <= 15 else None
-    eth_now = eth_kraken_last_quote[1] if eth_kraken_last_quote and now-eth_kraken_last_quote[0] <= 15 else None
-    btc_candles, eth_candles = _combo_pattern_candles(now)
-    if btc_candles is None or eth_candles is None:
-        return
-    btc = _combo_candle_pattern(btc_candles, btc_open, now, btc_strike, "UP", btc_now)
-    eth = _combo_candle_pattern(eth_candles, eth_open, now, eth_strike, "DOWN", eth_now)
-    combo_key = str(btc_market.get("ticker")) + "|" + str(eth_market.get("ticker"))
-    ensure_combo_divergence_alert_table(db)
-    row = db.execute("SELECT candidate_since,sent_at FROM kalshi_combo_divergence_alerts WHERE combo_key=?",
-                     (combo_key,)).fetchone()
-    if row and row[1] is not None:
-        return
-    matched = btc is not None and eth is not None and btc["matched"] and eth["matched"]
-    if not matched:
-        if row and row[0] is not None:
-            db.execute("UPDATE kalshi_combo_divergence_alerts SET candidate_since=NULL WHERE combo_key=?",
-                       (combo_key,))
-        return
-    candidate_since = float(row[0]) if row and row[0] is not None else now
-    if row is None:
-        db.execute("INSERT OR IGNORE INTO kalshi_combo_divergence_alerts (combo_key,candidate_since,sent_at) VALUES (?,?,NULL)",
-                   (combo_key, candidate_since))
-        return
-    if row[0] is None:
-        db.execute("UPDATE kalshi_combo_divergence_alerts SET candidate_since=? WHERE combo_key=?",
-                   (now, combo_key))
-        return
-    if now-candidate_since < COMBO_DIVERGENCE_CONFIRM_SECONDS:
-        return
-    message = (
-        "🔎 PATRÓN APARTE · POSIBLE BTC UP + ETH DOWN\\n"
-        f"BTC, sus propias velas: {btc['description']}; cierre {btc['close']:,.2f} "
-        f"sobre nivel {btc['level']:,.2f}.\\n"
-        f"ETH, sus propias velas: {eth['description']}; cierre {eth['close']:,.2f} "
-        f"bajo soporte {eth['level']:,.2f}.\\n"
-        f"Spot vs strike: BTC {btc['move']*100:+.3f}% · ETH {eth['move']*100:+.3f}%.\\n"
-        "Kalshi confirmó dos cierres consecutivos recientes BTC UP + ETH DOWN (n=2). "
-        "Muestra preliminar; velas Kraken no garantizan el cierre oficial RTI."
-    )
-    if notify(message, db=db, broadcast=False):
-        db.execute("UPDATE kalshi_combo_divergence_alerts SET sent_at=? WHERE combo_key=?",
-                   (now, combo_key))
-        log.info("Owner-only BTC UP + ETH DOWN separate-candle alert: %s", combo_key)
-
+    """Retired; no private divergence combo alert."""
+    return None
 
 
 def ensure_streak_combo_study_tables(db, now):
@@ -5820,61 +5529,9 @@ def record_streak_combo_settlements(db, now):
 
 
 def monitor_streak_combo_signals(db, now, open_btc, open_eth):
-    """After 72 hours, issue only a distinct owner alert backed by repeated streak/candle cases."""
-    started,ends,activated,done=ensure_streak_combo_study_tables(db,now)
-    if now<ends: return
-    if activated is None:
-        db.execute("UPDATE streak_combo_study SET activated_at=? WHERE id=1",(now,))
-        activated=now
-    if not done:
-        n=db.execute("SELECT COUNT(*) FROM streak_combo_observations").fetchone()[0]
-        message=("🧪 ESTUDIO APARTE BTC + ETH · 72 HORAS COMPLETADAS\n"
-                 f"Cierres oficiales emparejados: {n}.\n"
-                 "Activa desde ahora la evaluación separada BTC UP + ETH DOWN con rachas y velas cerradas. "
-                 "Solo avisará con al menos 3 casos previos y apoyo suavizado de 70% o más. "
-                 "Es experimental; no ejecuta operaciones.")
-        if notify(message,db=db,broadcast=False):
-            db.execute("UPDATE streak_combo_study SET completion_notified=1 WHERE id=1")
-        return
-    last=db.execute("SELECT value FROM telegram_state WHERE key='streak_combo_last_check'").fetchone()
-    if last and now-float(last[0])<20: return
-    db.execute("""INSERT INTO telegram_state(key,value) VALUES('streak_combo_last_check',?)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value""",(str(now),))
-    btc_bars,eth_bars=_combo_pattern_candles(now)
-    if btc_bars is None or eth_bars is None: return
-    for mb in open_btc:
-        btc_open,btc_close=ts(mb.get("open_time")),ts(mb.get("close_time"))
-        if btc_open is None or btc_close is None or not 60<=btc_close-now<=300: continue
-        for me in open_eth:
-            eth_open,eth_close=ts(me.get("open_time")),ts(me.get("close_time"))
-            if eth_open is None or eth_close is None or abs(btc_close-eth_close)>2: continue
-            if not 60<=eth_close-now<=300: continue
-            bd,bn=streak_combo_run(db,"BTC",btc_open-1); ed,en=streak_combo_run(db,"ETH",eth_open-1)
-            bc=streak_combo_candles(btc_bars,btc_open,now); ec=streak_combo_candles(eth_bars,eth_open,now)
-            if not bn or not en or bc["bias"]!="UP" or ec["bias"]!="DOWN": continue
-            params=(bd,streak_combo_band(bn),ed,streak_combo_band(en),"UP","DOWN")
-            rows=db.execute("""SELECT btc_direction,eth_direction FROM streak_combo_observations
-                WHERE btc_streak_direction=? AND
-                (CASE WHEN btc_streak_length=1 THEN '1' WHEN btc_streak_length BETWEEN 2 AND 3 THEN '2-3'
-                 WHEN btc_streak_length BETWEEN 4 AND 5 THEN '4-5' ELSE '6+' END)=?
-                AND eth_streak_direction=? AND
-                (CASE WHEN eth_streak_length=1 THEN '1' WHEN eth_streak_length BETWEEN 2 AND 3 THEN '2-3'
-                 WHEN eth_streak_length BETWEEN 4 AND 5 THEN '4-5' ELSE '6+' END)=?
-                AND btc_candle_bias=? AND eth_candle_bias=?""",params).fetchall()
-            n=len(rows); hits=sum(b=="UP" and e=="DOWN" for b,e in rows); rate=(hits+1)/(n+2) if n else 0
-            if n<3 or hits<3 or rate<0.70: continue
-            key=str(mb.get("ticker"))+"|"+str(me.get("ticker"))
-            if db.execute("SELECT 1 FROM streak_combo_signals WHERE combo_key=?",(key,)).fetchone(): continue
-            sig=f"BTC {bd}×{bn} / ETH {ed}×{en}; BTC candles UP and ETH candles DOWN"
-            msg=("🧭 SEÑAL APARTE · POSIBLE BTC UP + ETH DOWN\n"
-                 f"Rachas previas: BTC {bd} × {bn} · ETH {ed} × {en}.\n"
-                 f"Velas cerradas (5 min): BTC UP ({bc['green']}/5 verdes) · ETH DOWN ({ec['red']}/5 rojas).\n"
-                 f"Historial comparable: {hits}/{n} cierres BTC UP + ETH DOWN; apoyo suavizado {rate:.0%}.\n"
-                 "Experimental; Kalshi aún no confirmó el cierre y no garantiza el resultado.")
-            if notify(msg,db=db,broadcast=False):
-                db.execute("""INSERT INTO streak_combo_signals
-                    (combo_key,sent_at,signature,sample_count,target_hits,rate) VALUES(?,?,?,?,?,?)""",
-                    (key,now,sig,n,hits,rate))
+    """Retired; the historical study still receives official settlements."""
+    return None
+
 
 def scan(predictions_enabled=True):
     global last_results_check
@@ -5932,7 +5589,6 @@ def scan(predictions_enabled=True):
                 if q:
                     monitor_extreme_reversal(db, market, now, opened, closes, q[2])
 
-                # The combo alert below remains on its existing independent schedule.
         if eth_payload is not None:
             for market in eth_payload.get("markets", []):
                 ticker = market.get("ticker", "")
@@ -5954,15 +5610,6 @@ def scan(predictions_enabled=True):
             market_feed.audit(db, now)
         except Exception:
             log.exception("Read-only execution shadow audit unavailable; signals unchanged")
-        monitor_streak_combo_signals(db, now, open_btc, open_eth)
-        for btc_market in open_btc:
-            btc_close = ts(btc_market.get("close_time"))
-            for eth_market in open_eth:
-                eth_close = ts(eth_market.get("close_time"))
-                if (predictions_enabled and btc_close is not None and eth_close is not None
-                        and abs(btc_close-eth_close) <= 2):
-                    monitor_combo_divergence(db, btc_market, eth_market, now)
-                    send_btc_eth_combo(db, btc_market, eth_market, now)
         if now - last_results_check >= 60:
             check_results(db, now)
             try:
@@ -6098,9 +5745,9 @@ def _log_mid5m_shadow_counts(last_logged, now):
 
 
 def main():
-    log.info("Kalshi BTC15M adaptive alerts and BTC+ETH combos; no automatic trading")
-    log.info("RAFA_LOSS_GUARD active for BTC MID_5M and regular BTC+ETH combo")
-    log.info("RAFA_WIN_GATE active: MID_5M and regular BTC+ETH combo; same strategy and pattern, 12 settlements, 3 days; no orders")
+    log.info("Kalshi individual alerts: Telegram combos disabled; historical settlements preserved; no automatic trading")
+    log.info("RAFA_LOSS_GUARD active for BTC MID_5M")
+    log.info("RAFA_WIN_GATE active: MID_5M; same strategy and pattern, 12 settlements, 3 days; no orders")
     log.info("RAFA_Q_LEARNING active %s: live veto on repeated losses, same official settlement memory, no orders",_TG_Q_VERSION)
     btc_assistant.register_commands()
     _rad24_start()

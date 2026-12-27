@@ -43,9 +43,9 @@ COMMANDS = [
 ]
 SUBSCRIBER_COMMANDS = [
     {"command": "start", "description": "Iniciar el bot"},
-    {"command": "play", "description": "Activar alertas de predicciones y combos"},
+    {"command": "play", "description": "Activar alertas de predicciones individuales"},
     {"command": "senales", "description": "Ver la última predicción"},
-    {"command": "combos", "description": "Ver el último combo"},
+    {"command": "combos", "description": "Historial de combos, sin alertas"},
     {"command": "parar", "description": "Dejar de recibir alertas"},
 ]
 OWNER_COMMANDS = COMMANDS + [
@@ -850,9 +850,9 @@ def help_text(is_owner=False):
         return "\n".join([
             "🤖 RAFA — ACCESO DE SUSCRIPTOR",
             "/start — iniciar el bot",
-            "/play — activar predicciones y combos",
+            "/play — activar predicciones individuales",
             "/senales — ver la última predicción",
-            "/combos — ver el último combo",
+            "/combos — historial de combos, sin alertas",
             "/parar — dejar de recibir alertas",
         ])
     lines = [
@@ -995,13 +995,13 @@ def process_updates(db):
                 elif not is_owner and sensitive_request:
                     reply = "No puedo compartir detalles internos ni información personal del bot o del propietario."
                 elif not is_owner and command not in ("/start", "/ayuda", "/help", "/play", "/parar", "/stop", "/senales", "/combos"):
-                    reply = "🔒 Para suscriptores solo están disponibles las predicciones y los combos. La IA es privada."
+                    reply = "🔒 Para suscriptores solo están disponibles las predicciones individuales y el historial. La IA es privada."
                 elif command in ("/start", "/ayuda", "/help"):
                     reply = help_text(is_owner)
                 elif command == "/play":
                     db.execute("INSERT OR IGNORE INTO telegram_subscribers(chat_id) VALUES (?)",
                                (chat_id,))
-                    reply = ("✅ Suscripción activada. Este chat recibirá señales, revisiones "
+                    reply = ("✅ Suscripción activada. Este chat recibirá señales individuales, revisiones "
                              "y resultados oficiales. Usa /parar para dejar de recibirlos.")
                 elif command in ("/parar", "/stop"):
                     db.execute("DELETE FROM telegram_subscribers WHERE chat_id=?", (chat_id,))
