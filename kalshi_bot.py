@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_CEILING
 import requests
 import btc_assistant
+import rafa_opening_close
 from rafa_market_microstructure import MarketFeed, ladders
 
 market_feed = MarketFeed()
@@ -5750,6 +5751,8 @@ def main():
     log.info("RAFA_WIN_GATE active: MID_5M; same strategy and pattern, 12 settlements, 3 days; no orders")
     log.info("RAFA_Q_LEARNING active %s: live veto on repeated losses, same official settlement memory, no orders",_TG_Q_VERSION)
     btc_assistant.register_commands()
+    rafa_opening_close.start(DB_PATH, BASE, TOKEN, btc_assistant.OWNER_ID,
+                             lambda: not alerts_paused(), lambda: tuple(kraken_samples))
     _rad24_start()
     try:
         _tg_jump_start()
