@@ -57,22 +57,27 @@ def init(db):
     db.commit()
 
 
-def memory(db, opened):
-    # Existing official memory is shared; the learning record remains a separate phase.
-    db.execute("""UPDATE rafa_opening_close SET outcome=(
-       SELECT result FROM kalshi_15m_outcomes h WHERE h.ticker=rafa_opening_close.ticker
-        AND h.close_time=rafa_opening_close.close_at AND h.result IN ('yes','no'))
-       WHERE outcome IS NULL AND close_at<? AND EXISTS(
-        SELECT 1 FROM kalshi_15m_outcomes h WHERE h.ticker=rafa_opening_close.ticker
-        AND h.close_time=rafa_opening_close.close_at AND h.result IN ('yes','no'))""", (opened,))
-    db.commit()
-    outcomes = db.execute("""SELECT close_time, ticker, direction FROM kalshi_15m_outcomes
+def memory(db, opened, core=None):
+    # Keep reads of official outcomes in the core, but write opening feedback
+    # to its own database so the market scanning transaction cannot hold it.
+    source = core if core is not None else db
+    outcomes = source.execute("""SELECT close_time, ticker, direction FROM kalshi_15m_outcomes
        WHERE close_time<? AND direction IN ('UP','DOWN') ORDER BY close_time DESC LIMIT 24000""", (opened,)).fetchall()[::-1]
+    official = {t:(ticker,"yes" if side=="UP" else "no") for t,ticker,side in outcomes}
+    pending = db.execute("SELECT ticker,close_at FROM rafa_opening_close WHERE outcome IS NULL AND close_at<? ORDER BY close_at DESC LIMIT 240",(opened,)).fetchall()
+    complete=[]
+    for ticker, close_at in pending:
+        result=official.get(close_at)
+        if result and result[0]==ticker:
+            complete.append((result[1],ticker))
+    if complete:
+        db.executemany("UPDATE rafa_opening_close SET outcome=? WHERE ticker=? AND outcome IS NULL",complete)
+        db.commit()
     settled = db.execute("""SELECT ticker,side,outcome,snapshot FROM rafa_opening_close
        WHERE status='sent' AND outcome IN ('yes','no') AND close_at<?
        ORDER BY close_at DESC LIMIT 240""", (opened,)).fetchall()
     previous = contract_ticker(opened-PERIOD)
-    path = db.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples WHERE ticker=?
+    path = source.execute("""SELECT observed_at,yes_mid FROM kalshi_only_samples WHERE ticker=?
        AND observed_at>=? AND observed_at<? ORDER BY observed_at DESC LIMIT 48""",
        (previous, opened-240, opened)).fetchall()[::-1]
     paths = [(t, number(p)) for t,p in path if number(p) is not None and 0 < number(p) < 1]
@@ -207,12 +212,38 @@ def tick(db, opened, mem, market, samples, enabled, send, clock=time.time):
     return status
 
 
+def prepare_opening_memory(db, uri, opened, clock=time.time):
+    last_error = "deadline"
+    while clock()<opened-.55:
+        source = None
+        try:
+            source=sqlite3.connect(uri,uri=True,timeout=.65)
+            # No source writes. Import the old phase ledger once, including
+            # reserved attempts, so a restart can never duplicate Telegram sends.
+            if db.execute("PRAGMA user_version").fetchone()[0]==0:
+                if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rafa_opening_close'").fetchone():
+                    prior=source.execute("SELECT * FROM rafa_opening_close").fetchall()
+                    with db:
+                        db.executemany("INSERT OR IGNORE INTO rafa_opening_close VALUES(?,?,?,?,?,?,?,?,?)",prior)
+                db.execute("PRAGMA user_version=1")
+            return memory(db,opened,core=source), None
+        except sqlite3.OperationalError as exc:
+            last_error=getattr(exc,"sqlite_errorname","unknown")
+            time.sleep(.50)
+        finally:
+            if source is not None:
+                source.close()
+    return None,last_error
+
+
 def start(path, base, token, owner, enabled, spots):
     import requests
     if not token or not str(owner).isdigit() or int(owner)<=0:
         log.info("RAFA_OPEN_CLOSE no private owner configured")
         return
     def run():
+        from pathlib import Path
+        uri=Path(path).resolve().as_uri()+"?mode=ro"
         with requests.Session() as market_http, requests.Session() as tx:
             def deliver(text,deadline):
                 remaining=deadline-time.time()
@@ -236,10 +267,15 @@ def start(path, base, token, owner, enabled, spots):
                 while time.time()<boundary-16:
                     time.sleep(min(10,max(.1,boundary-16-time.time())))
                 try:
-                    db=sqlite3.connect(path,timeout=.25)
+                    db=sqlite3.connect(path+".opening-close.sqlite3",timeout=.16)
                     try:
                         init(db)
-                        mem=memory(db,boundary)
+                        mem, last_error=prepare_opening_memory(db,uri,boundary)
+                        if mem is None:
+                            log.warning("RAFA_OPEN_CLOSE memory unavailable ticker=%s cause=%s",
+                                        contract_ticker(boundary),last_error)
+                            boundary=max(boundary+PERIOD,(int(time.time()//PERIOD)+1)*PERIOD)
+                            continue
                         for attempt in range(3):
                             until=boundary+.32+attempt*.70-time.time()
                             if until>0:
@@ -266,7 +302,7 @@ def start(path, base, token, owner, enabled, spots):
                     finally:
                         db.close()
                 except (sqlite3.Error, ValueError, OSError) as e:
-                    log.warning("RAFA_OPEN_CLOSE skipped ticker=%s cause=%s",contract_ticker(boundary),type(e).__name__)
+                    log.warning("RAFA_OPEN_CLOSE skipped ticker=%s cause=%s",contract_ticker(boundary),getattr(e,"sqlite_errorname",type(e).__name__))
                 boundary=max(boundary+PERIOD,(int(time.time()//PERIOD)+1)*PERIOD)
     threading.Thread(target=run,daemon=True,name="rafa-opening-close").start()
     log.info("RAFA_OPEN_CLOSE active version=%s window=0–5s owner-only no orders",VERSION)

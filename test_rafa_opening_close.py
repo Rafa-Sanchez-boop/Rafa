@@ -1,8 +1,11 @@
 import json
 import sqlite3
 import unittest
+import tempfile
+import time
+from pathlib import Path
 from datetime import datetime, timezone
-from rafa_opening_close import contract_ticker, init, tick, memory, decide
+from rafa_opening_close import contract_ticker, init, tick, memory, decide, prepare_opening_memory
 
 OPENED = 1798438500
 def dt(t): return datetime.fromtimestamp(t, timezone.utc).isoformat()
@@ -51,5 +54,23 @@ class Opening(unittest.TestCase):
         self.assertEqual(d["own"][0][:3],(t,"UP","yes"))
         d["own"]*=30
         self.assertGreater(decide(d,market(),None)[1]["weights"]["book"], .52)
+
+    def test_core_write_does_not_block_opening_ledger(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"core.sqlite"
+            core=sqlite3.connect(path)
+            core.execute("CREATE TABLE kalshi_15m_outcomes(close_time INTEGER,ticker TEXT,result TEXT,direction TEXT)")
+            core.execute("CREATE TABLE kalshi_only_samples(ticker TEXT,observed_at REAL,yes_mid TEXT)")
+            init(core)
+            core.execute("BEGIN IMMEDIATE")
+            core.execute("INSERT INTO kalshi_15m_outcomes VALUES(?,?,?,?)",(OPENED-900,"uncommitted","yes","UP"))
+            own=sqlite3.connect(Path(folder)/"opening.sqlite")
+            init(own)
+            mem,err=prepare_opening_memory(own,path.as_uri()+"?mode=ro",OPENED,clock=lambda:OPENED-4)
+            self.assertIsNone(err)
+            self.assertEqual(mem["history_n"],0)
+            self.assertEqual(tick(own,OPENED,mem,market(),(),lambda:True,self.send,lambda:OPENED+.7),"sent")
+            self.assertEqual(len(self.calls),1)
+            own.close();core.rollback();core.close()
 
 if __name__=="__main__":unittest.main()
