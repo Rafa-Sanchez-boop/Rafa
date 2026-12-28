@@ -1,4 +1,4 @@
-"""Owner-only 0–5 s BTC close forecasts; never acts on orders."""
+"""Owner-only 5–10 s BTC close forecasts; never acts on orders."""
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
@@ -351,7 +351,16 @@ def prepare_opening_memory(db, uri, opened, clock=time.time):
     return None,last_error
 
 
-def start(path, base, token, owner, enabled, spots):
+def opening_for_consensus(db, opened):
+    t=contract_ticker(opened)
+    r=db.execute("SELECT issued,side,delivered FROM rafa_opening_close WHERE ticker=? AND status='sent'",(t,)).fetchone()
+    if not r or not r[2] or not opened+EARLIEST<=r[0]<opened+WINDOW:
+        return None
+    return {"schema":1,"ticker":t,"side":r[1],"at":int(r[0]*1000),
+            "close":int((opened+PERIOD)*1000),"ack":int(r[2]*1000)}
+
+
+def start(path, base, token, owner, enabled, spots, mirror=None):
     import requests
     if not token or not str(owner).isdigit() or int(owner)<=0:
         log.info("RAFA_OPEN_CLOSE no private owner configured")
@@ -434,6 +443,10 @@ def start(path, base, token, owner, enabled, spots):
                             outcome=tick(db,boundary,mem,market,spots(),enabled,deliver)
                             if outcome in ("sent","expired","duplicate","unconfirmed"):
                                 why=None
+                                if outcome=="sent" and mirror:
+                                    data=opening_for_consensus(db,boundary)
+                                    if data:
+                                        mirror(data)
                                 break
                             if outcome=="abstained":
                                 b,a=(number(market.get(k)) for k in ("yes_bid_dollars","yes_ask_dollars"))

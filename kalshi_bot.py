@@ -5745,6 +5745,32 @@ def _log_mid5m_shadow_counts(last_logged, now):
 
 
 
+def mirror_opening_consensus(data):
+    # Give the private Telegram delivery priority; this runs only after its acknowledgement.
+    endpoint="https://rafa-panel-btc-eth.sapphirecrumb32.chatgpt.site"
+    if PANEL_URL!=endpoint or not PANEL_SECRET or not PANEL_SITES_AUTH:
+        log.warning("RAFA_OPEN_CLOSE consensus mirror not configured")
+        return
+    for attempt in range(3):
+        if time.time()*1000>=data["close"]:
+            break
+        try:
+            r=requests.post(endpoint+"/api/consenso-telegram-apertura",json=data,
+                headers={"Authorization":"Bearer "+PANEL_SECRET,
+                    "OAI-Sites-Authorization":"Bearer "+PANEL_SITES_AUTH},
+                timeout=(1.5,3.0),allow_redirects=False)
+            if r.ok and r.json().get("ok") is True:
+                log.info("RAFA_OPEN_CLOSE consensus mirrored ticker=%s side=%s",data["ticker"],data["side"])
+                return
+            if 300<=r.status_code<500 and r.status_code not in (408,429):
+                log.warning("RAFA_OPEN_CLOSE consensus mirror HTTP %s ticker=%s",r.status_code,data["ticker"])
+                return
+        except (requests.RequestException,ValueError):
+            pass
+        if attempt<2:time.sleep(attempt+1)
+    log.warning("RAFA_OPEN_CLOSE consensus mirror unavailable ticker=%s",data["ticker"])
+
+
 def main():
     log.info("Kalshi individual alerts: Telegram combos disabled; historical settlements preserved; no automatic trading")
     log.info("RAFA_LOSS_GUARD active for BTC MID_5M")
@@ -5752,7 +5778,7 @@ def main():
     log.info("RAFA_Q_LEARNING active %s: live veto on repeated losses, same official settlement memory, no orders",_TG_Q_VERSION)
     btc_assistant.register_commands()
     rafa_opening_close.start(DB_PATH, BASE, TOKEN, btc_assistant.OWNER_ID,
-                             lambda: not alerts_paused(), lambda: tuple(kraken_samples))
+                             lambda: not alerts_paused(), lambda: tuple(kraken_samples), mirror_opening_consensus)
     _rad24_start()
     try:
         _tg_jump_start()
