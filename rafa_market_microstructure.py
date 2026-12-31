@@ -269,23 +269,35 @@ class MarketFeed:
             rollover = False
             try:
                 ws = websocket.create_connection(KALSHI_WS, header=self._headers(), timeout=3)
-                ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": list(tickers)}}))
-                log.info("Kalshi read-only WebSocket connected")
+                # Opt in to netted per-price deltas to prevent server-side
+                # subscription buffer overflow (Kalshi error 25).
+                ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {
+                    "channels": ["orderbook_delta"], "market_tickers": list(tickers),
+                    "update_interval_ms": 1000}}))
+                log.info("Kalshi read-only WebSocket connected (1000ms batched deltas)")
+                connected_at = last_frame = time.monotonic()
                 while True:
                     with self.lock:
                         if self.tickers != tickers:
                             rollover = True
                             break
                     try:
-                        self._accept_kalshi(json.loads(ws.recv()))
-                        with self.lock:
-                            if any(ladders(b, "UP") for b, _ in self.ws_books.values()):
-                                delay = 2
+                        raw = ws.recv()
                     except websocket.WebSocketTimeoutException:
                         # No valid fresh update means REST is used; heartbeat is not a quote.
+                        if time.monotonic() - last_frame >= 20:
+                            raise ValueError("WebSocket idle")
                         continue
+                    if not raw:
+                        raise ValueError("WebSocket closed")
+                    last_frame = time.monotonic()
+                    self._accept_kalshi(json.loads(raw))
+                    # Do not sort all price ladders on every frame. Consumers
+                    # validate depth and freshness when requesting a book.
+                    if last_frame - connected_at >= 30:
+                        delay = 2
             except Exception as exc:
-                safe_reasons = {"Missing sequence","Sequence gap","Invalid snapshot","Delta without snapshot","Invalid delta","Negative depth"}
+                safe_reasons = {"Missing sequence","Sequence gap","Invalid snapshot","Delta without snapshot","Invalid delta","Negative depth","WebSocket idle","WebSocket closed"}
                 reason = str(exc) if isinstance(exc, ValueError) and (str(exc) in safe_reasons or str(exc).startswith("Kalshi subscription error code ")) else type(exc).__name__
                 log.warning("Kalshi WebSocket fallback to REST (%s)", reason)
             finally:
@@ -293,7 +305,10 @@ class MarketFeed:
                     self.ws_books.clear()
                     self.seq.clear()
                 if ws:
-                    ws.close()
+                    try:
+                        ws.close(timeout=1)
+                    except Exception:
+                        pass
             if not rollover:
                 time.sleep(delay)
                 delay = min(60, delay*2)
