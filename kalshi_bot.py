@@ -873,6 +873,88 @@ class _RadarL2Book:
                         volume=b+a,n=len(recent),spread=spread)
 
 
+# Dedicated data-only bridge. Separate from Radar scoring/strategy state.
+# The existing authenticated BRTI socket remains the sole producer; no
+# Kalshi credentials, balances, signals or orders cross this boundary.
+from collections import deque as _brti_deque
+from threading import Lock as _brti_lock_type
+_brti_bridge_ticks = _brti_deque(maxlen=1200)
+_brti_bridge_lock = _brti_lock_type()
+_BRIDGE_BRTI_URL = "https://rafa-kalshi-scalping.sapphirecrumb32.chatgpt.site/api/brti-bridge"
+
+
+def _brti_bridge_capture(data):
+    if not os.getenv("RAFA_SCALPING_BRTI_SECRET") or not isinstance(data, dict):
+        return
+    if data.get("type") != "value" or data.get("id") != "BRTI" or data.get("repeatOfPreviousValue") is True:
+        return
+    try:
+        stamp = int(data["time"])
+        price = float(data["value"])
+        now = int(time.time()*1000)
+        if not math.isfinite(price) or price <= 0 or not now-5000 <= stamp <= now+1000:
+            return
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return
+    with _brti_bridge_lock:
+        _brti_bridge_ticks.append((stamp,price))
+
+
+def _brti_bridge_worker():
+    secret = os.getenv("RAFA_SCALPING_BRTI_SECRET","")
+    auth = os.getenv("RAFA_SCALPING_BRTI_SITES_AUTH","")
+    if not secret or not auth:
+        return
+    headers = {"X-Rafa-Brti-Bridge":secret,"OAI-Sites-Authorization":"Bearer "+auth}
+    session = requests.Session()
+    last_ack = 0
+    last_log = 0.0
+    last_status = None
+    log.info("RAFA_SCALPING_BRTI private read-only relay started")
+    while True:
+        start = time.monotonic()
+        delay = 3.0
+        try:
+            now = int(time.time()*1000)
+            with _brti_bridge_lock:
+                rows = tuple(_brti_bridge_ticks)
+            cutoff = max(now-920000,last_ack-15000)
+            current = {t:p for t,p in rows if cutoff <= t <= now}
+            latest = max(current,default=0)
+            if latest > last_ack:
+                payload = {"index":"BRTI","source":"kalshi_cfbenchmarks_ws",
+                           "ticks":[{"t":t,"price":p} for t,p in sorted(current.items())]}
+                r = session.post(_BRIDGE_BRTI_URL,json=payload,headers=headers,timeout=(2,3),allow_redirects=False)
+                status = r.status_code
+                if status==200:
+                    info = r.json()
+                    accepted = info.get("lastTickAt")
+                    if isinstance(accepted,int) and accepted>=latest:
+                        last_ack = latest
+                        signal = ("ok",bool(info.get("ready")))
+                        if signal!=last_status or start-last_log>=60:
+                            log.info("RAFA_SCALPING_BRTI relay OK: recent=%s span_ms=%s age_ms=%s ready=%s",
+                                     info.get("recent"),info.get("spanMs"),info.get("ageMs"),info.get("ready"))
+                            last_log = start
+                            last_status = signal
+                    else:
+                        status = "invalid acknowledgement"
+                if status!=200:
+                    if status!=last_status or start-last_log>=60:
+                        log.warning("RAFA_SCALPING_BRTI relay unavailable (%s)",status)
+                        last_status,last_log=status,start
+                    delay = 30 if status in (401,403,429) else 6
+            elif start-last_log>=60:
+                log.info("RAFA_SCALPING_BRTI waiting for new official observations")
+                last_log=start
+        except (requests.RequestException,ValueError,TypeError,AttributeError):
+            if last_status!="unavailable" or start-last_log>=60:
+                log.warning("RAFA_SCALPING_BRTI relay unavailable")
+                last_status,last_log="unavailable",start
+            delay=6
+        time.sleep(max(0.5,delay-(time.monotonic()-start)))
+
+
 def _rad24_extra_source(venue, recent):
     import websocket
     wait=2
@@ -905,6 +987,7 @@ def _rad24_extra_source(venue, recent):
                         continue
                     raw=body.get("data")
                     data=json.loads(raw) if isinstance(raw,str) else {}
+                    _brti_bridge_capture(data)
                     avg=body.get("avg_60s_data") or {}
                     stamp=float(data.get("time",0))/1000
                     p=float(data.get("value",0))
@@ -1003,6 +1086,8 @@ def _rad24_l2_worker(key, auth):
     threading.Thread(target=_rad24_kalshi_trades,args=(live,),daemon=True,name="rafa-kalshi-trades").start()
     for venue in ("BF","BRTI"):
         threading.Thread(target=_rad24_extra_source,args=(venue,extra),daemon=True,name="rafa-source-"+venue).start()
+    if os.getenv("RAFA_SCALPING_BRTI_SECRET") and os.getenv("RAFA_SCALPING_BRTI_SITES_AUTH"):
+        threading.Thread(target=_brti_bridge_worker,daemon=True,name="rafa-scalping-brti-relay").start()
     endpoints={
         "CB":("wss://ws-feed.exchange.coinbase.com",
               [{"type":"subscribe","product_ids":["BTC-USD"],"channels":["level2_batch","matches"]}]),
