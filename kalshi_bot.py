@@ -633,6 +633,14 @@ class _RadarSocketTape:
                 self.rows={k:x for k,x in self.rows.items() if k>=floor}
                 self.bad={k for k in self.bad if k>=floor}
 
+    def invalidate_connection(self, now):
+        """Never fill missing trades; keep only completed, verified history."""
+        with self.lock:
+            self.bad.update((self.current,int(now//60)*60))
+            self.events.clear()
+            self.last=0
+            self.status="warming"
+
     def quote(self, book):
         if not book:
             return
@@ -694,6 +702,8 @@ class _RadarSocketTape:
 
 def _rad24_kalshi_trades(live):
     import websocket
+    previous_target=None
+    tape=None
     while True:
         sock=None
         try:
@@ -703,16 +713,23 @@ def _rad24_kalshi_trades(live):
                 time.sleep(1)
                 continue
             target=sorted(tickers)[-1]
-            tape=_RadarSocketTape("K")
+            if target!=previous_target:
+                tape=_RadarSocketTape("K")
+                previous_target=target
             live["K_TAPE"]=(target,tape)
             sock=websocket.create_connection("wss://external-api-ws.kalshi.com/trade-api/ws/v2",
-                                              header=market_feed._headers(),timeout=7)
+                                              header=market_feed._headers(),timeout=25)
             sock.send(json.dumps({"id":1,"cmd":"subscribe","params":{"channels":["trade"],"market_ticker":target}}))
             while True:
                 with market_feed.lock:
                     if target not in market_feed.tickers:
                         break
-                msg=json.loads(sock.recv())
+                opcode,raw=sock.recv_data(control_frame=True)
+                if opcode==websocket.ABNF.OPCODE_CLOSE:
+                    raise ConnectionError("Kalshi trade channel closed")
+                if opcode!=websocket.ABNF.OPCODE_TEXT:
+                    continue
+                msg=json.loads(raw)
                 if msg.get("type")=="error":
                     raise ValueError("Kalshi trade channel rejected")
                 if msg.get("type")!="trade":
@@ -728,6 +745,8 @@ def _rad24_kalshi_trades(live):
         except Exception as exc:
             log.warning("RAFA_RADAR_ALL_WS Kalshi trades reconnect %s",type(exc).__name__)
         finally:
+            if tape is not None:
+                tape.invalidate_connection(time.time())
             live.pop("K_TAPE",None)
             if sock is not None:
                 try:sock.close(timeout=1)
@@ -1070,6 +1089,42 @@ def _rad24_same_kalshi_book(now):
     return None
 
 
+def _rad24_kraken_trades(live, prior):
+    """Independent public trade tape; L2 checksum resets cannot discard candles."""
+    import websocket
+    tape=_RadarSocketTape("KR",prior)
+    state=_RadarL2Book("KR")
+    state.tape=tape
+    live["KR_TRADES"]=state
+    delay=1
+    last_notice=0
+    while True:
+        socket=None
+        try:
+            socket=websocket.create_connection("wss://ws.kraken.com/v2",timeout=15,enable_multithread=False)
+            socket.send(json.dumps({"method":"subscribe","params":{
+                "channel":"trade","symbol":["BTC/USD"],"snapshot":False}}))
+            while True:
+                raw=socket.recv()
+                if not raw:
+                    raise ConnectionError("Kraken trade channel disconnected")
+                state.feed(json.loads(raw,parse_float=Decimal),time.time())
+                if tape.last and time.time()-tape.last<=12:
+                    delay=1
+        except Exception as exc:
+            tape.invalidate_connection(time.time())
+            state.trade=None
+            if time.time()-last_notice>=60:
+                log.warning("RAFA_RADAR_ALL_WS Kraken trades reconnect %s",type(exc).__name__)
+                last_notice=time.time()
+        finally:
+            if socket is not None:
+                try:socket.close(timeout=1)
+                except Exception:pass
+        time.sleep(delay)
+        delay=min(30,delay*2)
+
+
 def _rad24_l2_worker(key, auth):
     import threading
     live={}
@@ -1084,6 +1139,7 @@ def _rad24_l2_worker(key, auth):
     except (sqlite3.Error,ValueError):
         pass
     threading.Thread(target=_rad24_kalshi_trades,args=(live,),daemon=True,name="rafa-kalshi-trades").start()
+    threading.Thread(target=_rad24_kraken_trades,args=(live,old.get("KR",[])),daemon=True,name="rafa-kraken-trades").start()
     for venue in ("BF","BRTI"):
         threading.Thread(target=_rad24_extra_source,args=(venue,extra),daemon=True,name="rafa-source-"+venue).start()
     if os.getenv("RAFA_SCALPING_BRTI_SECRET") and os.getenv("RAFA_SCALPING_BRTI_SITES_AUTH"):
@@ -1092,8 +1148,7 @@ def _rad24_l2_worker(key, auth):
         "CB":("wss://ws-feed.exchange.coinbase.com",
               [{"type":"subscribe","product_ids":["BTC-USD"],"channels":["level2_batch","matches"]}]),
         "KR":("wss://ws.kraken.com/v2",
-              [{"method":"subscribe","params":{"channel":"book","symbol":["BTC/USD"],"depth":10}},
-               {"method":"subscribe","params":{"channel":"trade","symbol":["BTC/USD"],"snapshot":False}}])
+              [{"method":"subscribe","params":{"channel":"book","symbol":["BTC/USD"],"depth":10}}])
     }
     def stream(venue):
         import websocket
@@ -1102,7 +1157,8 @@ def _rad24_l2_worker(key, auth):
         while True:
             socket=None
             state=_RadarL2Book(venue)
-            state.tape=_RadarSocketTape(venue,old.get(venue,[]))
+            if venue=="CB":
+                state.tape=_RadarSocketTape(venue,old.get(venue,[]))
             live[venue]=state
             try:
                 url,subscriptions=endpoints[venue]
@@ -1126,7 +1182,8 @@ def _rad24_l2_worker(key, auth):
                     old[venue]=state.tape.history(time.time())
                 live[venue]=None
                 if time.time()-last_notice>=60:
-                    log.warning("RAFA_RADAR_L2 reconnect venue=%s kind=%s",venue,type(exc).__name__)
+                    reason=str(exc) if isinstance(exc,ValueError) and str(exc) in ("Kraken book checksum mismatch","public book disconnected","public book not current","public book stale","crossed or incomplete public book","Kraken subscription failed") else type(exc).__name__
+                    log.warning("RAFA_RADAR_L2 reconnect venue=%s reason=%s",venue,reason)
                     last_notice=time.time()
             finally:
                 if socket is not None:
@@ -1148,22 +1205,23 @@ def _rad24_l2_worker(key, auth):
             last_send=now
             try:
                 k,c=live.get("KR"),live.get("CB")
+                kt=live.get("KR_TRADES")
                 raw_k=_rad24_same_kalshi_book(now)
                 contract=live.get("K_TAPE")
                 if raw_k and contract and raw_k["ticker"]==contract[0]:
                     contract[1].quote(raw_k)
                 live_motors={
                     "CB":c.tape.frame(now) if c and c.tape else None,
-                    "KR":k.tape.frame(now) if k and k.tape else None,
+                    "KR":kt.tape.frame(now) if kt and kt.tape else None,
                     "K":dict(**contract[1].frame(now),ticker=contract[0]) if contract else None,
                 }
-                frame={"KR":k.quote if k else None,"CB":c.quote if c else None,"trade":k.trade if k else None,
+                frame={"KR":k.quote if k else None,"CB":c.quote if c else None,"trade":kt.trade if kt else None,
                        "BF":extra.get("BF"),"BRTI":extra.get("BRTI"),"K":raw_k,"motors":live_motors}
                 if now-last_save>=65:
                     last_save=now
                     try:
                         with sqlite3.connect(path,timeout=1) as cache:
-                            for name,state in (("CB",c),("KR",k)):
+                            for name,state in (("CB",c),("KR",kt)):
                                 if state and state.tape:
                                     cache.execute("INSERT OR REPLACE INTO bars VALUES (?,?)",
                                                   (name,json.dumps(state.tape.history(now),separators=(",",":"))))
