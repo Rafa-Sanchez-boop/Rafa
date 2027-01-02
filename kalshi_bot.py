@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_CEILING
 import requests
 import btc_assistant
 import rafa_opening_close
+import rafa_mid5m_ai
 from rafa_market_microstructure import MarketFeed, ladders
 
 market_feed = MarketFeed()
@@ -3513,6 +3514,93 @@ def _mid5m_review_reasons(now):
         log.exception("RAFA_MID5M_REASON review failed; alerts unchanged")
 
 
+def _mid5m_ai_emit(db, market, now, opened_at, close_at, ticker, context, path,
+                   bid, ask, mid, since_open_change, one_minute_change, above_share,
+                   crossings, trade_flow, baseline_direction, baseline_score, trial_direction,
+                   market_score, path_score, short_score, flow_score, history_score, candle_score,
+                   learned_score):
+    """Only the minute-five directional notice uses this independent model."""
+    observed = time.time()
+    if not opened_at+300 <= observed < close_at or observed-now > 25 or observed-context["asOf"] > 35:
+        return
+    pat = rafa_mid5m_ai.pattern(db, opened_at)
+    f = rafa_mid5m_ai.vector(context, pat, float(mid),
+                            [(t,float(v)) for t,v in path], flow_score if trade_flow["trades"] else None)
+    record = dict(context,kalshi=dict(bid=float(bid),ask=float(ask),mid=float(mid),
+                 samples=len(path),path_change=float(since_open_change),flow_count=trade_flow["trades"]),
+                 legacy=dict(baseline=baseline_direction,score=baseline_score,trial=trial_direction))
+    result = rafa_mid5m_ai.observe(db,ticker,opened_at,close_at,observed,record,pat,f)
+    if not result:
+        return
+    direction = result["predicted"]
+    if not direction:
+        alerted_phases.add((ticker,"MID_5M"))
+        log.info("RAFA_MID5M_AI_ABSTAIN ticker=%s score=%.3f n=%d",ticker,result["score"],result["training"])
+        return
+    summary = rafa_mid5m_ai.stats(db)
+    accuracy_text = (f"{summary['wins']} acertadas · {summary['misses']} falladas (solo IA nueva, liquidadas)"
+                     if summary["wins"]+summary["misses"] else "aún sin señales IA liquidadas")
+    message = (
+        f"🧭 BTC 15M · ANÁLISIS DESPUÉS DE 5 MIN\n"
+        f"🧾 Contrato: {ticker}\n"
+        f"🔮 Proyección al cierre: {direction_label(direction)}\n"
+        f"🧪 IA independiente experimental · puntuación {result['score']:+.2f}, no probabilidad.\n"
+        f"📊 Kalshi ahora: UP {mid:.0%} · DOWN {1-mid:.0%}; "
+        f"cambio desde inicio {since_open_change:+.1%}.\n"
+        f"📈 Trayectoria del contrato: {above_share:.0%} de muestras sobre 50¢; {crossings} cruces.\n"
+        f"📚 Contrato anterior: {pat.get('previous') or 'sin dato'} · patrón verificado n={pat.get('n',0)}.\n"
+        f"🕯 EMA9 y velas cerradas: {f['spotSources']} fuentes · compras/ventas ejecutadas: "
+        f"{f['flowSources']} actuales, {f['priorFlowSources']} en minuto anterior.\n"
+        f"📊 Historial experimental: {accuracy_text}; observaciones aprendidas={result['training']}.\n"
+        "Pronóstico experimental de dirección de cierre; no confirmación ni orden."
+    )
+    subscriber_message = (f"BTC 15M · ANÁLISIS DESPUÉS DE 5 MIN\n"
+                          f"Proyección experimental de cierre: {direction_label(direction)}\n"
+                          "No es garantía ni recomendación de entrada.")
+    send_at = time.time()
+    if send_at >= close_at or not rafa_mid5m_ai.claim(db,ticker,send_at):
+        return
+    # Keep the established Telegram delivery and post-ACK Consenso mirror.
+    ack = notify(message, db=db, broadcast=True, subscriber_msg=subscriber_message)
+    acknowledged_at = time.time()
+    rafa_mid5m_ai.acknowledge(db,ticker,acknowledged_at,bool(ack))
+    alerted_phases.add((ticker,"MID_5M"))
+    if not ack:
+        db.commit()
+        return
+    rules = json.dumps({"phase":"MID_5M","version":rafa_mid5m_ai.VERSION,
+                        "experimental":True,"separate_learning":True,"automatic_orders":False})
+    db.execute("""INSERT OR IGNORE INTO kalshi_only_alerts
+        (ticker,phase,sent_at,direction,bot_version,rules_snapshot) VALUES (?,?,?,?,?,?)""",
+        (ticker,"MID_5M",acknowledged_at,direction,rafa_mid5m_ai.VERSION,rules))
+    db.execute("""INSERT OR IGNORE INTO mid5m_experiment_predictions
+        (ticker,issued_at,baseline_direction,trial_direction) VALUES (?,?,?,?)""",
+        (ticker,observed,baseline_direction,trial_direction))
+    # Do NOT contribute these features to shared opening/late-phase model.
+    db.execute("""INSERT OR IGNORE INTO kalshi_prediction_feedback
+        (id,ticker,phase,predicted_direction,issued_at,close_at,start_price,target_price,
+         status,source,bot_version,rules_snapshot,model_features) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (f"kalshi-cycle:{ticker}:MID_5M",ticker,"MID_5M",direction,observed,close_at,
+         None,None,"pending","bot_forecast",rafa_mid5m_ai.VERSION,rules,None))
+    db.commit()
+    log.info("RAFA_MID5M_AI_SENT ticker=%s direction=%s score=%.3f n=%d",ticker,direction,result["score"],result["training"])
+    # Existing legacy manual proposal remains its own strategy, never fed the
+    # AI model score or history. Suppress a contradictory proposal attached
+    # to this experimental notice rather than sending mixed messages.
+    if direction == baseline_direction and abs(baseline_score)>=OWNER_OPERATION_MIN_SCORE:
+        key = _tg_mid_key(baseline_direction,market_score,path_score,short_score,flow_score,
+                          history_score,candle_score,learned_score,close_at-now)
+        signature = json.dumps([BOT_VERSION,key],separators=(",",":"))
+        if not _tg_mid_repeated_loss(db,ticker,key,observed) and _tg_mid_winner(db,ticker,key,signature,observed)[0]:
+            rows = db.execute("""SELECT predicted_direction=actual_direction FROM kalshi_prediction_feedback
+                WHERE status='evaluated' AND source='bot_forecast' AND phase='MID_5M'
+                AND predicted_direction=? AND actual_direction IN ('UP','DOWN')
+                AND COALESCE(bot_version,'')<>? ORDER BY evaluated_at DESC LIMIT 100""",
+                (baseline_direction,rafa_mid5m_ai.VERSION)).fetchall()
+            accuracy = sum(bool(x[0]) for x in rows)/len(rows) if rows else None
+            maybe_send_owner_operation(db,market,observed,baseline_direction,baseline_score,mid,bid,ask,
+                                       accuracy,len(rows),crossings,above_share,one_minute_change)
+
 def mid_contract_analysis_signal(db, market, now):
     """Send one owner-only closing-direction analysis after five minutes."""
     ticker = market.get("ticker", "")
@@ -3520,7 +3608,21 @@ def mid_contract_analysis_signal(db, market, now):
         return
     opened_at, close_at = ts(market.get("open_time")), ts(market.get("close_time"))
     if (opened_at is None or close_at is None or close_at <= now
-            or abs((close_at-opened_at)-900) > 60 or now-opened_at < 300):
+            or abs((close_at-opened_at)-900) > 60 or now<opened_at):
+        return
+    ai_enabled = rafa_mid5m_ai.active_for(db,opened_at,close_at,now)
+    mid_ai_context = None
+    if ai_enabled:
+        rafa_mid5m_ai.settle(db,now)
+        if now-opened_at < 300:
+            rafa_mid5m_ai.collect(ticker,opened_at,now,current=False)
+            return
+        if db.execute("SELECT 1 FROM rafa_mid5m_ai_observations_v1 WHERE ticker=?",(ticker,)).fetchone():
+            return
+        mid_ai_context = rafa_mid5m_ai.collect(ticker,opened_at,now,current=True)
+        if not mid_ai_context:
+            return
+    elif now-opened_at < 300:
         return
     db.execute("""CREATE TABLE IF NOT EXISTS mid5m_experiment_predictions
         (ticker TEXT PRIMARY KEY, issued_at REAL NOT NULL,
@@ -3611,6 +3713,12 @@ def mid_contract_analysis_signal(db, market, now):
     weak_projection = abs(trial_score) < 0.25
     if market_disagrees or short_candle_disagrees or weak_projection:
         trial_direction = "WAIT"
+
+    if ai_enabled:
+        return _mid5m_ai_emit(db,market,now,opened_at,close_at,ticker,mid_ai_context,path,
+            bid,ask,mid,since_open_change,one_minute_change,above_share,crossings,trade_flow,
+            baseline_direction,baseline_score,trial_direction,market_score,path_score,short_score,
+            flow_score,history_score,candle_score,learned_score)
 
     accuracy, accuracy_count = mid_contract_analysis_accuracy(db, direction)
     confirmation = ""
