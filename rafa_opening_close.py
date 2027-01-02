@@ -360,7 +360,7 @@ def opening_for_consensus(db, opened):
             "close":int((opened+PERIOD)*1000),"ack":int(r[2]*1000)}
 
 
-def start(path, base, token, owner, enabled, spots, mirror=None):
+def start(path, base, token, owner, enabled, spots, mirror=None, mirror_delivery=None):
     import requests
     if not token or not str(owner).isdigit() or int(owner)<=0:
         log.info("RAFA_OPEN_CLOSE no private owner configured")
@@ -377,8 +377,19 @@ def start(path, base, token, owner, enabled, spots, mirror=None):
                     r=tx.post("https://api.telegram.org/bot"+token+"/sendMessage",
                         json={"chat_id":str(owner),"text":text},
                         timeout=(min(.65,remaining/2), min(1.2,remaining/2)),allow_redirects=False)
-                    if r.ok and r.json().get("ok"):
-                        return time.time()
+                    if r.ok:
+                        payload=r.json()
+                        if payload.get("ok"):
+                            ack=time.time()
+                            # Copy the exact original only after ACK; callback cannot
+                            # change Telegram's original success or timestamp.
+                            try:
+                                mid=payload.get("result",{}).get("message_id")
+                                if mirror_delivery and type(mid) is int and mid>0:
+                                    mirror_delivery(text,mid)
+                            except Exception:
+                                log.warning("RAFA_OPEN_CLOSE exact mirror skipped; Telegram unchanged")
+                            return ack
                 except (requests.RequestException, ValueError):
                     pass
                 return None
