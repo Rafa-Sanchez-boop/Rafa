@@ -570,6 +570,18 @@ def _rad24_is_market_alert(message):
     if "prueba de telegram" in s:
         return False
     head="\n".join(s.splitlines()[:4])
+    # Add only the known, owner-delivered market notice formats to the mirror.
+    # This does not change Telegram delivery, trade logic or vote classification.
+    first=s.splitlines()[0].strip() if s.splitlines() else ""
+    if (re.fullmatch(r"⚡ salto de cotización · (?:btc|eth)",first)
+        or re.fullmatch(r"🔔 btc 15m · posible movimiento hacia 70% (?:up|down)",first)
+        or re.fullmatch(r"🧭 btc 15m · apertura \| pronóstico al cierre",first)
+        or re.fullmatch(r"🟡 btc · primeros 5 min",first)
+        or re.fullmatch(r"📊 kalshi btc 15m · resultados oficiales",first)
+        or re.fullmatch(r"🏁 btc · resultado de operación propuesta",first)
+        or re.fullmatch(r"📥 btc 15m · operación propuesta: entrar (?:up|down) \((?:yes|no)\)",first)
+        or re.fullmatch(r"(?:🟢 up ↑|🔴 down ↓) · últimos 5 min",first)):
+        return True
     return bool(re.search(r"\b(?:btc|eth|bitcoin|ethereum|kalshi)\b|\bkx(?:btc|eth)15m-",s) and
         re.search(r"\b(?:radar|predicci[oó]n|señal|alerta|giro|proyecci[oó]n|pron[oó]stico|combo|cierre|apertura|rebote|forecast|momentum|impulso|liquidaci[oó]n)\b",head))
 
@@ -5921,7 +5933,7 @@ def main():
     log.info("RAFA_Q_LEARNING active %s: live veto on repeated losses, same official settlement memory, no orders",_TG_Q_VERSION)
     btc_assistant.register_commands()
     rafa_opening_close.start(DB_PATH, BASE, TOKEN, btc_assistant.OWNER_ID,
-                             lambda: not alerts_paused(), lambda: tuple(kraken_samples), mirror_opening_consensus)
+                             lambda: not alerts_paused(), lambda: tuple(kraken_samples), mirror_opening_consensus, _rad24_enqueue)
     _rad24_start()
     try:
         _tg_jump_start()
